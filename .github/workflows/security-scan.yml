@@ -1,5 +1,5 @@
 # Vendored copy of cortex-mesh/cortex-mesh .github/workflows/security-scan.yml
-# at commit a836763adf6107261486ce9f1cde8c08b07feadf
+# at commit 2ba8db3dd6444953dad8f8947eb31552d521d063
 # (ADR-012). A public repo cannot call a private repo's reusable workflow, so
 # the jobs are copied here with fixed triggers and inputs.
 # Public repos get GitHub-hosted runners for free, so this uses ubuntu-latest.
@@ -49,10 +49,23 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch trusted scanner config (base branch / previous tip)
+      - name: Remove any committed .sec-base (never follow a symlink)
+        run: |
+          set -euo pipefail
+          # SEC-092: a PR can commit `.sec-base` as a symlink. actions/checkout empties
+          # an existing target directory before cloning into it, so a symlink here would
+          # make it delete whatever the link points at. `rm -rf` removes the link itself
+          # without following it. Refuse to continue if anything is still there.
+          rm -rf "$GITHUB_WORKSPACE/.sec-base"
+          if [ -e "$GITHUB_WORKSPACE/.sec-base" ] || [ -L "$GITHUB_WORKSPACE/.sec-base" ]; then
+            echo "::error::could not remove .sec-base from the workspace"
+            exit 1
+          fi
+
+      - name: Fetch trusted scanner config (base branch / previous tip / default branch)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.event.repository.default_branch }}
           path: .sec-base
           fetch-depth: 1
           sparse-checkout: |
@@ -69,9 +82,13 @@ jobs:
         run: |
           set -euo pipefail
           # Scanner exceptions and settings are read from the BASE branch for pull
-          # requests and from the previous tip for pushes, never from the commit
-          # being scanned, so a change cannot silence its own scan. (Schedule and
-          # manual runs use the checked-out commit, which is already merged.)
+          # requests, from the previous tip for pushes and from the default branch
+          # for manual, scheduled and first-push runs, never from the commit being
+          # scanned, so a change cannot silence its own scan.
+          if [ -L "$GITHUB_WORKSPACE/.sec-base" ] || [ ! -d "$GITHUB_WORKSPACE/.sec-base" ]; then
+            echo "::error::.sec-base is missing or a symlink"
+            exit 1
+          fi
           src="$GITHUB_WORKSPACE/.sec-base"
           # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
           # see its content. Fail closed unless the BASE branch lists the path in
@@ -83,7 +100,10 @@ jobs:
               160000\ *)
                 sm_path="${rec#*$'\t'}"
                 sm_safe="$(printf '%s' "$sm_path" | tr -c 'A-Za-z0-9._/-' '?')"
-                if [ -f "$okfile" ] && [ ! -L "$okfile" ] \
+                # A path with a newline would be split into several patterns by grep and
+                # could match an allow-list entry it is not equal to: never allow it.
+                case "$sm_path" in *$'\n'*) sm_nl=1 ;; *) sm_nl=0 ;; esac
+                if [ "$sm_nl" = 0 ] && [ -f "$okfile" ] && [ ! -L "$okfile" ] \
                    && grep -qxF -- "$sm_path" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$okfile"); then
                   echo "note: submodule $sm_safe is allow-listed on the base branch and is not scanned"
                 else
@@ -170,8 +190,10 @@ jobs:
           #  * the source is the .git directory, not the work tree, so the work tree's
           #    .gitleaksignore and .gitattributes (`-diff` hides content from `git log -p`)
           #    are never consulted;
-          #  * for pull requests merge commits are diffed against each parent (-m) so a secret
-          #    added in a merge resolution is seen.
+          #  * merge commits are diffed against each parent (-m) on every event (pull request,
+          #    push, schedule, manual), so a secret added only in a merge resolution is seen.
+          #    (Side effect: a merge also re-reports content that came in through it; accepted
+          #    findings then need a .gitleaksignore fingerprint on the base branch.)
           # Newer git can read .gitattributes from a tree even in a bare repository; pin the
           # attribute source to the empty tree so the PR's attributes can never apply.
           export GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
@@ -185,8 +207,7 @@ jobs:
             mkdir -p /tmp/gitleaks-no-ignore
             ignore_dir=/tmp/gitleaks-no-ignore
           fi
-          logopts="$range"
-          if [ "$EVENT_NAME" = "pull_request" ]; then logopts="-m $range"; fi
+          logopts="-m $range"
           # --redact keeps secret values out of logs and reports. Exit 2 = leaks.
           rc=0
           "$tools/gitleaks" git "$work/.git" \
@@ -300,10 +321,23 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Fetch trusted scanner config (base branch / previous tip)
+      - name: Remove any committed .sec-base (never follow a symlink)
+        run: |
+          set -euo pipefail
+          # SEC-092: a PR can commit `.sec-base` as a symlink. actions/checkout empties
+          # an existing target directory before cloning into it, so a symlink here would
+          # make it delete whatever the link points at. `rm -rf` removes the link itself
+          # without following it. Refuse to continue if anything is still there.
+          rm -rf "$GITHUB_WORKSPACE/.sec-base"
+          if [ -e "$GITHUB_WORKSPACE/.sec-base" ] || [ -L "$GITHUB_WORKSPACE/.sec-base" ]; then
+            echo "::error::could not remove .sec-base from the workspace"
+            exit 1
+          fi
+
+      - name: Fetch trusted scanner config (base branch / previous tip / default branch)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.event.repository.default_branch }}
           path: .sec-base
           fetch-depth: 1
           sparse-checkout: |
@@ -320,9 +354,13 @@ jobs:
         run: |
           set -euo pipefail
           # Scanner exceptions and settings are read from the BASE branch for pull
-          # requests and from the previous tip for pushes, never from the commit
-          # being scanned, so a change cannot silence its own scan. (Schedule and
-          # manual runs use the checked-out commit, which is already merged.)
+          # requests, from the previous tip for pushes and from the default branch
+          # for manual, scheduled and first-push runs, never from the commit being
+          # scanned, so a change cannot silence its own scan.
+          if [ -L "$GITHUB_WORKSPACE/.sec-base" ] || [ ! -d "$GITHUB_WORKSPACE/.sec-base" ]; then
+            echo "::error::.sec-base is missing or a symlink"
+            exit 1
+          fi
           src="$GITHUB_WORKSPACE/.sec-base"
           # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
           # see its content. Fail closed unless the BASE branch lists the path in
@@ -334,7 +372,10 @@ jobs:
               160000\ *)
                 sm_path="${rec#*$'\t'}"
                 sm_safe="$(printf '%s' "$sm_path" | tr -c 'A-Za-z0-9._/-' '?')"
-                if [ -f "$okfile" ] && [ ! -L "$okfile" ] \
+                # A path with a newline would be split into several patterns by grep and
+                # could match an allow-list entry it is not equal to: never allow it.
+                case "$sm_path" in *$'\n'*) sm_nl=1 ;; *) sm_nl=0 ;; esac
+                if [ "$sm_nl" = 0 ] && [ -f "$okfile" ] && [ ! -L "$okfile" ] \
                    && grep -qxF -- "$sm_path" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$okfile"); then
                   echo "note: submodule $sm_safe is allow-listed on the base branch and is not scanned"
                 else
@@ -519,10 +560,23 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Fetch trusted scanner config (base branch / previous tip)
+      - name: Remove any committed .sec-base (never follow a symlink)
+        run: |
+          set -euo pipefail
+          # SEC-092: a PR can commit `.sec-base` as a symlink. actions/checkout empties
+          # an existing target directory before cloning into it, so a symlink here would
+          # make it delete whatever the link points at. `rm -rf` removes the link itself
+          # without following it. Refuse to continue if anything is still there.
+          rm -rf "$GITHUB_WORKSPACE/.sec-base"
+          if [ -e "$GITHUB_WORKSPACE/.sec-base" ] || [ -L "$GITHUB_WORKSPACE/.sec-base" ]; then
+            echo "::error::could not remove .sec-base from the workspace"
+            exit 1
+          fi
+
+      - name: Fetch trusted scanner config (base branch / previous tip / default branch)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.event.repository.default_branch }}
           path: .sec-base
           fetch-depth: 1
           sparse-checkout: |
@@ -539,9 +593,13 @@ jobs:
         run: |
           set -euo pipefail
           # Scanner exceptions and settings are read from the BASE branch for pull
-          # requests and from the previous tip for pushes, never from the commit
-          # being scanned, so a change cannot silence its own scan. (Schedule and
-          # manual runs use the checked-out commit, which is already merged.)
+          # requests, from the previous tip for pushes and from the default branch
+          # for manual, scheduled and first-push runs, never from the commit being
+          # scanned, so a change cannot silence its own scan.
+          if [ -L "$GITHUB_WORKSPACE/.sec-base" ] || [ ! -d "$GITHUB_WORKSPACE/.sec-base" ]; then
+            echo "::error::.sec-base is missing or a symlink"
+            exit 1
+          fi
           src="$GITHUB_WORKSPACE/.sec-base"
           # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
           # see its content. Fail closed unless the BASE branch lists the path in
@@ -553,7 +611,10 @@ jobs:
               160000\ *)
                 sm_path="${rec#*$'\t'}"
                 sm_safe="$(printf '%s' "$sm_path" | tr -c 'A-Za-z0-9._/-' '?')"
-                if [ -f "$okfile" ] && [ ! -L "$okfile" ] \
+                # A path with a newline would be split into several patterns by grep and
+                # could match an allow-list entry it is not equal to: never allow it.
+                case "$sm_path" in *$'\n'*) sm_nl=1 ;; *) sm_nl=0 ;; esac
+                if [ "$sm_nl" = 0 ] && [ -f "$okfile" ] && [ ! -L "$okfile" ] \
                    && grep -qxF -- "$sm_path" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$okfile"); then
                   echo "note: submodule $sm_safe is allow-listed on the base branch and is not scanned"
                 else
@@ -812,10 +873,23 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Fetch trusted scanner config (base branch / previous tip)
+      - name: Remove any committed .sec-base (never follow a symlink)
+        run: |
+          set -euo pipefail
+          # SEC-092: a PR can commit `.sec-base` as a symlink. actions/checkout empties
+          # an existing target directory before cloning into it, so a symlink here would
+          # make it delete whatever the link points at. `rm -rf` removes the link itself
+          # without following it. Refuse to continue if anything is still there.
+          rm -rf "$GITHUB_WORKSPACE/.sec-base"
+          if [ -e "$GITHUB_WORKSPACE/.sec-base" ] || [ -L "$GITHUB_WORKSPACE/.sec-base" ]; then
+            echo "::error::could not remove .sec-base from the workspace"
+            exit 1
+          fi
+
+      - name: Fetch trusted scanner config (base branch / previous tip / default branch)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.event.repository.default_branch }}
           path: .sec-base
           fetch-depth: 1
           sparse-checkout: |
@@ -832,9 +906,13 @@ jobs:
         run: |
           set -euo pipefail
           # Scanner exceptions and settings are read from the BASE branch for pull
-          # requests and from the previous tip for pushes, never from the commit
-          # being scanned, so a change cannot silence its own scan. (Schedule and
-          # manual runs use the checked-out commit, which is already merged.)
+          # requests, from the previous tip for pushes and from the default branch
+          # for manual, scheduled and first-push runs, never from the commit being
+          # scanned, so a change cannot silence its own scan.
+          if [ -L "$GITHUB_WORKSPACE/.sec-base" ] || [ ! -d "$GITHUB_WORKSPACE/.sec-base" ]; then
+            echo "::error::.sec-base is missing or a symlink"
+            exit 1
+          fi
           src="$GITHUB_WORKSPACE/.sec-base"
           # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
           # see its content. Fail closed unless the BASE branch lists the path in
@@ -846,7 +924,10 @@ jobs:
               160000\ *)
                 sm_path="${rec#*$'\t'}"
                 sm_safe="$(printf '%s' "$sm_path" | tr -c 'A-Za-z0-9._/-' '?')"
-                if [ -f "$okfile" ] && [ ! -L "$okfile" ] \
+                # A path with a newline would be split into several patterns by grep and
+                # could match an allow-list entry it is not equal to: never allow it.
+                case "$sm_path" in *$'\n'*) sm_nl=1 ;; *) sm_nl=0 ;; esac
+                if [ "$sm_nl" = 0 ] && [ -f "$okfile" ] && [ ! -L "$okfile" ] \
                    && grep -qxF -- "$sm_path" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$okfile"); then
                   echo "note: submodule $sm_safe is allow-listed on the base branch and is not scanned"
                 else
@@ -1090,12 +1171,21 @@ jobs:
           rm -rf "$scan"; mkdir -p "$scan"
           git ls-files -z -- ':(exclude,glob)**/.gitignore' ':(exclude,glob)**/.semgrepignore' \
             | tar --null -T - -c -f - | tar -x -C "$scan"
-          if [ -f "$base/.semgrepignore" ]; then cp "$base/.semgrepignore" "$scan/.semgrepignore"; fi
+          # SEC-094: semgrep silently skips tests/, vendor/, build/, dist/ ... when there is no
+          # .semgrepignore at the scan root. Always provide one: the base branch's, or a
+          # comment-only file that overrides the default ignore list. Files over 1 MB are
+          # skipped by default too; --max-target-bytes 0 removes that limit.
+          if [ -f "$base/.semgrepignore" ]; then
+            cp "$base/.semgrepignore" "$scan/.semgrepignore"
+          else
+            printf '# base branch has no .semgrepignore: nothing is ignored (also replaces the default ignore list)\n' > "$scan/.semgrepignore"
+          fi
           cd "$scan"
           rc=0
           "$tools/venv/bin/semgrep" scan \
             --config "$tools/security-audit.yml" --severity ERROR --error \
             --metrics=off --disable-version-check --strict --quiet --disable-nosem \
+            --max-target-bytes 0 \
             ${exclude_args[@]+"${exclude_args[@]}"} \
             --json-output "$reports/semgrep.json" . || rc=$?
           echo "### semgrep" >> /tmp/summary.md
@@ -1202,10 +1292,23 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Fetch trusted scanner config (base branch / previous tip)
+      - name: Remove any committed .sec-base (never follow a symlink)
+        run: |
+          set -euo pipefail
+          # SEC-092: a PR can commit `.sec-base` as a symlink. actions/checkout empties
+          # an existing target directory before cloning into it, so a symlink here would
+          # make it delete whatever the link points at. `rm -rf` removes the link itself
+          # without following it. Refuse to continue if anything is still there.
+          rm -rf "$GITHUB_WORKSPACE/.sec-base"
+          if [ -e "$GITHUB_WORKSPACE/.sec-base" ] || [ -L "$GITHUB_WORKSPACE/.sec-base" ]; then
+            echo "::error::could not remove .sec-base from the workspace"
+            exit 1
+          fi
+
+      - name: Fetch trusted scanner config (base branch / previous tip / default branch)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.event.repository.default_branch }}
           path: .sec-base
           fetch-depth: 1
           sparse-checkout: |
@@ -1222,9 +1325,13 @@ jobs:
         run: |
           set -euo pipefail
           # Scanner exceptions and settings are read from the BASE branch for pull
-          # requests and from the previous tip for pushes, never from the commit
-          # being scanned, so a change cannot silence its own scan. (Schedule and
-          # manual runs use the checked-out commit, which is already merged.)
+          # requests, from the previous tip for pushes and from the default branch
+          # for manual, scheduled and first-push runs, never from the commit being
+          # scanned, so a change cannot silence its own scan.
+          if [ -L "$GITHUB_WORKSPACE/.sec-base" ] || [ ! -d "$GITHUB_WORKSPACE/.sec-base" ]; then
+            echo "::error::.sec-base is missing or a symlink"
+            exit 1
+          fi
           src="$GITHUB_WORKSPACE/.sec-base"
           # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
           # see its content. Fail closed unless the BASE branch lists the path in
@@ -1236,7 +1343,10 @@ jobs:
               160000\ *)
                 sm_path="${rec#*$'\t'}"
                 sm_safe="$(printf '%s' "$sm_path" | tr -c 'A-Za-z0-9._/-' '?')"
-                if [ -f "$okfile" ] && [ ! -L "$okfile" ] \
+                # A path with a newline would be split into several patterns by grep and
+                # could match an allow-list entry it is not equal to: never allow it.
+                case "$sm_path" in *$'\n'*) sm_nl=1 ;; *) sm_nl=0 ;; esac
+                if [ "$sm_nl" = 0 ] && [ -f "$okfile" ] && [ ! -L "$okfile" ] \
                    && grep -qxF -- "$sm_path" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$okfile"); then
                   echo "note: submodule $sm_safe is allow-listed on the base branch and is not scanned"
                 else
@@ -1310,8 +1420,10 @@ jobs:
             echo "No Python files; bandit skipped." | tee -a /tmp/summary.md
             exit 0
           fi
-          # Exclude VCS, virtualenvs, vendored and git-ignored directories.
-          excludes="./.git,./.venv,./venv,./node_modules,./.tox,./build,./dist,*/site-packages"
+          # SEC-094: only the VCS directory (and untracked git-ignored directories, which a
+          # fresh CI checkout does not have) are excluded. Committed build/, dist/, vendored or
+          # node_modules Python files are scanned like any other tracked code.
+          excludes="./.git"
           while IFS= read -r d; do
             if [ -n "$d" ]; then excludes="$excludes,./${d%/}"; fi
           done < <(git ls-files --others --ignored --exclude-standard --directory)

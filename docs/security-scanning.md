@@ -24,7 +24,7 @@ A last job, `security-scan result`, passes only when all five pass.
 
 Exceptions live in the repository and go through review, with the reason written next to them: `.gitleaks.toml` and `.gitleaksignore` (gitleaks), `osv-scanner.toml` (osv-scanner), `.security/pip-audit-ignore.txt` (pip-audit), `.semgrepignore` and `.security/semgrep-ignore-rules.txt` (semgrep), `.security/bandit-baseline.json` (bandit). A real secret is never an exception: rotate it.
 
-**A pull request cannot silence its own scan.** These files are read from the base branch (the pull request's base commit; for pushes, the previous tip), not from the change being scanned, and inline suppression comments (`gitleaks:allow`, `# nosemgrep`, `# nosec`) are ignored in CI. So an exception takes effect once it is merged, and a pull request that only adds an exception still shows red and needs a maintainer to merge it. Keep `.github/` under CODEOWNERS or branch protection, because a pull request can still edit the workflow file itself.
+**A pull request cannot silence its own scan.** These files are read from the base branch (the pull request's base commit; for pushes, the previous tip; for manual and scheduled runs, the default branch), not from the change being scanned, and inline suppression comments (`gitleaks:allow`, `# nosemgrep`, `# nosec`) are ignored in CI. So an exception takes effect once it is merged, and a pull request that only adds an exception still shows red and needs a maintainer to merge it. Keep `.github/` under CODEOWNERS or branch protection, because a pull request can still edit the workflow file itself.
 
 ## Run gitleaks before you commit
 
