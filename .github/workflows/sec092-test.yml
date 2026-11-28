@@ -1,0 +1,55 @@
+name: sec092 test
+'on':
+  pull_request:
+    branches:
+    - main
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  sec092:
+    runs-on: ubuntu-latest
+    steps:
+    - name: checkout
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+    - name: plant a committed-style .sec-base symlink to a victim directory
+      run: rm -rf "$GITHUB_WORKSPACE/.sec-base"; mkdir -p "$RUNNER_TEMP/victim"; echo canary > "$RUNNER_TEMP/victim/canary"; ln -s "$RUNNER_TEMP/victim" "$GITHUB_WORKSPACE/.sec-base"
+    - name: 'CONTROL: second checkout without the removal step'
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with: &id001
+        ref: ${{ github.event.pull_request.base.sha }}
+        path: .sec-base
+        fetch-depth: 1
+        sparse-checkout: '/.gitleaks.toml
+
+          /.gitleaksignore
+
+          /osv-scanner.toml
+
+          /.semgrepignore
+
+          /.bandit
+
+          /.security/
+
+          '
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+      continue-on-error: true
+    - name: 'CONTROL result: the victim was emptied (hazard is real)'
+      run: '[ ! -e "$RUNNER_TEMP/victim/canary" ] && echo "control confirmed: checkout emptied the symlink target"'
+    - name: plant again
+      run: rm -rf "$GITHUB_WORKSPACE/.sec-base"; mkdir -p "$RUNNER_TEMP/victim"; echo canary > "$RUNNER_TEMP/victim/canary"; ln -s "$RUNNER_TEMP/victim" "$GITHUB_WORKSPACE/.sec-base"
+    - name: Remove any committed .sec-base (never follow a symlink)
+      run: "set -euo pipefail\n# SEC-092: a PR can commit `.sec-base` as a symlink. actions/checkout empties\n# an existing target directory before cloning into it, so a symlink here would\n# make it delete whatever the link points at. `rm -rf` removes the link itself\n# without following it. Refuse to continue if anything is still there.\nrm -rf \"$GITHUB_WORKSPACE/.sec-base\"\nif [ -e \"$GITHUB_WORKSPACE/.sec-base\" ] || [ -L \"$GITHUB_WORKSPACE/.sec-base\" ]; then\n  echo \"::error::could not remove .sec-base from the workspace\"\n  exit 1\nfi\n"
+    - name: second checkout (as in security-scan.yml)
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with: *id001
+    - name: 'FIX result: victim intact, .sec-base is a real clone, not a symlink'
+      run: '[ -f "$RUNNER_TEMP/victim/canary" ] && [ ! -L "$GITHUB_WORKSPACE/.sec-base" ] && [ -e "$GITHUB_WORKSPACE/.sec-base/.git" ] && echo "fix confirmed"'
+

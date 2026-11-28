@@ -1,0 +1,40 @@
+name: ref expression test
+'on':
+  pull_request:
+    branches:
+    - main
+permissions:
+  contents: read
+jobs:
+  ref:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: pull_request uses the PR base commit
+          ctx: '{"event_name":"pull_request","sha":"cccccccccccccccccccccccccccccccccccccccc","event":{"pull_request":{"base":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"repository":{"default_branch":"trunk"}}}'
+          want: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        - name: push uses the previous tip
+          ctx: '{"event_name":"push","sha":"cccccccccccccccccccccccccccccccccccccccc","event":{"before":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repository":{"default_branch":"trunk"}}}'
+          want: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        - name: first push of a branch (before = zeros) uses the default branch
+          ctx: '{"event_name":"push","sha":"cccccccccccccccccccccccccccccccccccccccc","event":{"before":"0000000000000000000000000000000000000000","repository":{"default_branch":"trunk"}}}'
+          want: trunk
+        - name: push with no before uses the default branch
+          ctx: '{"event_name":"push","sha":"cccccccccccccccccccccccccccccccccccccccc","event":{"repository":{"default_branch":"trunk"}}}'
+          want: trunk
+        - name: workflow_dispatch uses the default branch
+          ctx: '{"event_name":"workflow_dispatch","sha":"cccccccccccccccccccccccccccccccccccccccc","event":{"repository":{"default_branch":"trunk"}}}'
+          want: trunk
+        - name: schedule uses the default branch
+          ctx: '{"event_name":"schedule","sha":"cccccccccccccccccccccccccccccccccccccccc","event":{"repository":{"default_branch":"trunk"}}}'
+          want: trunk
+    name: ${{ matrix.name }}
+    steps:
+    - name: expression result must equal the expected ref
+      env:
+        GOT: ${{ fromJSON(matrix.ctx).event_name == 'pull_request' && fromJSON(matrix.ctx).event.pull_request.base.sha || (fromJSON(matrix.ctx).event_name == 'push' && fromJSON(matrix.ctx).event.before != '0000000000000000000000000000000000000000' && fromJSON(matrix.ctx).event.before) || fromJSON(matrix.ctx).event.repository.default_branch }}
+        WANT: ${{ matrix.want }}
+      run: echo "got=$GOT want=$WANT"; [ "$GOT" = "$WANT" ]
+
