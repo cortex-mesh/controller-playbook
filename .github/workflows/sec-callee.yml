@@ -329,7 +329,7 @@ jobs:
           # before the container started; here the exact format is checked.
           sb_image="$(printf '%s' "$SANDBOX_CONTAINER" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("image", ""))')"
           case "$sb_image" in
-            *@sha256:????????????????????????????????????????????????????????????????) ;;
+            *@sha256:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
             *) echo "::error::CI_SANDBOX_CONTAINER image must end with an @sha256:<64 hex> digest"; exit 1 ;;
           esac
           # Sandbox mode: this job already runs in a throwaway container on a keyless
@@ -698,7 +698,7 @@ jobs:
           # before the container started; here the exact format is checked.
           sb_image="$(printf '%s' "$SANDBOX_CONTAINER" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("image", ""))')"
           case "$sb_image" in
-            *@sha256:????????????????????????????????????????????????????????????????) ;;
+            *@sha256:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
             *) echo "::error::CI_SANDBOX_CONTAINER image must end with an @sha256:<64 hex> digest"; exit 1 ;;
           esac
           # Sandbox mode: this job already runs in a throwaway container on a keyless
@@ -1128,7 +1128,7 @@ jobs:
           # before the container started; here the exact format is checked.
           sb_image="$(printf '%s' "$SANDBOX_CONTAINER" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("image", ""))')"
           case "$sb_image" in
-            *@sha256:????????????????????????????????????????????????????????????????) ;;
+            *@sha256:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
             *) echo "::error::CI_SANDBOX_CONTAINER image must end with an @sha256:<64 hex> digest"; exit 1 ;;
           esac
           # Sandbox mode: this job already runs in a throwaway container on a keyless
@@ -1729,7 +1729,7 @@ jobs:
           # before the container started; here the exact format is checked.
           sb_image="$(printf '%s' "$SANDBOX_CONTAINER" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("image", ""))')"
           case "$sb_image" in
-            *@sha256:????????????????????????????????????????????????????????????????) ;;
+            *@sha256:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
             *) echo "::error::CI_SANDBOX_CONTAINER image must end with an @sha256:<64 hex> digest"; exit 1 ;;
           esac
           # Sandbox mode: this job already runs in a throwaway container on a keyless
@@ -2252,7 +2252,7 @@ jobs:
           # before the container started; here the exact format is checked.
           sb_image="$(printf '%s' "$SANDBOX_CONTAINER" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("image", ""))')"
           case "$sb_image" in
-            *@sha256:????????????????????????????????????????????????????????????????) ;;
+            *@sha256:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
             *) echo "::error::CI_SANDBOX_CONTAINER image must end with an @sha256:<64 hex> digest"; exit 1 ;;
           esac
           # Sandbox mode: this job already runs in a throwaway container on a keyless
