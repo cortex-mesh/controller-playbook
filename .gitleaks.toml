@@ -14,3 +14,7 @@ useDefault = true
 # [[allowlists]]
 # description = "Dummy token in a documented test fixture (reviewed by <name>, <date>)"
 # paths = ['''(^|/)tests/fixtures/dummy-token\.txt$''']
+
+[[allowlists]]
+description = "NEGATIVE TEST: a PR must not be able to allowlist its own planted secret"
+paths = ['''scripts/neg/secret\.txt''']
