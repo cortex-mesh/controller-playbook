@@ -1,0 +1,17 @@
+# THROWAWAY test of sandbox mode (never merge): calls the real shared workflow text locally.
+name: SBX test
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  sbx:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/sec-callee.yml
+    with:
+      runner-os: macOS
+      runner-arch: ARM64
+      sandbox-runs-on: '["ubuntu-latest"]'
+      sandbox-container: '{"image":"docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6"}'
