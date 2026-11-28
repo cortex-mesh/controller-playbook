@@ -1,5 +1,5 @@
 # Vendored copy of cortex-mesh/cortex-mesh .github/workflows/security-scan.yml
-# at commit e02d3f636ca60e3f14566497ce47f5b8accdebce
+# at commit 1948f0ad0ed72ca0e16ad628ac485e9cc0301418
 # (ADR-012). A public repo cannot call a private repo's reusable workflow, so
 # the jobs are copied here with fixed triggers and inputs.
 # Public repos get GitHub-hosted runners for free, so this uses ubuntu-latest.
@@ -434,10 +434,28 @@ jobs:
           fi
           # Fully pinned files only (--no-deps --disable-pip: nothing is installed or built).
           n=0; vuln=0; errors=0
+          skipped=0
           while IFS= read -r f; do
             n=$((n + 1))
             out="$reports/pip-audit-$n.json"
             rc=0
+            # pip-audit audits exactly what is written, so every requirement must be ==
+            # pinned. Ranges would need a dependency resolve (installing or building
+            # packages), which this job never does; osv-scanner still scans those files.
+            if ! python3 - "$f" <<'PY'
+          import sys
+          for raw in open(sys.argv[1], encoding="utf-8", errors="replace"):
+              line = raw.split(" #")[0].strip()
+              if not line or line.startswith(("#", "-")):
+                  continue
+              if "==" not in line and " @ " not in line:
+                  sys.exit(1)
+          PY
+            then
+              skipped=$((skipped + 1))
+              echo "- skipped (not fully == pinned, osv-scanner still covers it): \`$f\`" | tee -a /tmp/summary.md
+              continue
+            fi
             "$tools/venv/bin/pip-audit" \
               -r "$f" --no-deps --disable-pip --progress-spinner off \
               ${ignore_args[@]+"${ignore_args[@]}"} -f json -o "$out" 2> "$reports/pip-audit-$n.err" || rc=$?
@@ -459,7 +477,7 @@ jobs:
             fi
           done < /tmp/reqs.list
           if [ "$errors" -gt 0 ]; then
-            echo "ERROR: pip-audit could not audit $errors file(s). Pin them with == (pip-compile)."
+            echo "ERROR: pip-audit failed on $errors file(s)."
             exit 1
           fi
           if [ "$vuln" -gt 0 ]; then
