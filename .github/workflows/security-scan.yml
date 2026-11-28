@@ -1,5 +1,5 @@
 # Vendored copy of cortex-mesh/cortex-mesh .github/workflows/security-scan.yml
-# at commit cd61037205a7bab38f46c7525b371cb5cdb98262
+# at commit b5e6168eb52a59e82945ecc049655f72b37b0854
 # (ADR-012). A public repo cannot call a private repo's reusable workflow, so
 # the jobs are copied here with fixed triggers and inputs.
 # Public repos get GitHub-hosted runners for free, so this uses ubuntu-latest.
@@ -43,6 +43,38 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Fetch trusted scanner config (base branch / previous tip)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+          path: .sec-base
+          fetch-depth: 1
+          sparse-checkout: |
+            /.gitleaks.toml
+            /.gitleaksignore
+            /osv-scanner.toml
+            /.semgrepignore
+            /.bandit
+            /.security/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Stage trusted scanner config
+        run: |
+          set -euo pipefail
+          # Scanner exceptions and settings are read from the BASE branch for pull
+          # requests and from the previous tip for pushes, never from the commit
+          # being scanned, so a change cannot silence its own scan. (Schedule and
+          # manual runs use the checked-out commit, which is already merged.)
+          dest="$RUNNER_TEMP/sec-base"
+          rm -rf "$dest"; mkdir -p "$dest"
+          src="$GITHUB_WORKSPACE/.sec-base"
+          for p in .gitleaks.toml .gitleaksignore osv-scanner.toml .semgrepignore .bandit .security; do
+            if [ -e "$src/$p" ] && [ ! -L "$src/$p" ]; then cp -R "$src/$p" "$dest/$p"; fi
+          done
+          find "$dest" -type l -delete
+          rm -rf "$GITHUB_WORKSPACE/.sec-base"
 
       - name: Run gitleaks in a throwaway container
         env:
@@ -91,6 +123,9 @@ jobs:
           set -euo pipefail
           reports=/tmp/reports
           tools=/tmp/sec
+          work="${SEC_WORK:-/work}"
+          base="${SEC_BASE:-/base}"
+          cd "$work"
           # PR: base..head. Push: before..sha. Anything else (or a new branch, or a force
           # push whose old tip is gone): full history reachable from HEAD.
           range="--full-history HEAD"
@@ -104,12 +139,35 @@ jobs:
               fi ;;
           esac
           echo "gitleaks range: $range"
-          # --redact keeps secret values out of logs and reports. Exit 2 = leaks. The
-          # repo's .gitleaks.toml and .gitleaksignore are honored from the root.
+          # SEC-082: a PR must not silence its own scan.
+          #  * config and .gitleaksignore come from the BASE branch ($base), never the PR head;
+          #  * inline `gitleaks:allow` comments are ignored;
+          #  * the source is the .git directory, not the work tree, so the work tree's
+          #    .gitleaksignore and .gitattributes (`-diff` hides content from `git log -p`)
+          #    are never consulted;
+          #  * for pull requests merge commits are diffed against each parent (-m) so a secret
+          #    added in a merge resolution is seen.
+          # Newer git can read .gitattributes from a tree even in a bare repository; pin the
+          # attribute source to the empty tree so the PR's attributes can never apply.
+          export GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+          cfg="$base/.gitleaks.toml"
+          if [ ! -f "$cfg" ]; then
+            printf '[extend]\nuseDefault = true\n' > /tmp/gitleaks-default.toml
+            cfg=/tmp/gitleaks-default.toml
+          fi
+          ignore_dir="$base"
+          if [ ! -f "$base/.gitleaksignore" ]; then
+            mkdir -p /tmp/gitleaks-no-ignore
+            ignore_dir=/tmp/gitleaks-no-ignore
+          fi
+          logopts="$range"
+          if [ "$EVENT_NAME" = "pull_request" ]; then logopts="-m $range"; fi
+          # --redact keeps secret values out of logs and reports. Exit 2 = leaks.
           rc=0
-          "$tools/gitleaks" git . \
+          "$tools/gitleaks" git "$work/.git" \
             --no-banner --no-color --redact --exit-code 2 \
-            --log-opts="$range" \
+            --config "$cfg" --gitleaks-ignore-path "$ignore_dir" --ignore-gitleaks-allow \
+            --log-opts="$logopts" \
             --report-format json --report-path "$reports/gitleaks.json" || rc=$?
           {
             echo "### gitleaks"
@@ -132,23 +190,25 @@ jobs:
                   (f.get("Commit") or "")[:10], f.get("Fingerprint")))
           PY
           if [ "$rc" -ne 0 ]; then
-            echo "ERROR: gitleaks failed (exit $rc). Rotate any real secret; for a reviewed false positive add its fingerprint to .gitleaksignore."
+            echo "ERROR: gitleaks failed (exit $rc). Rotate any real secret; for a reviewed false positive add its fingerprint to .gitleaksignore on the base branch (a PR cannot exempt itself)."
             exit 1
           fi
 
           PHASE2
           log="$RUNNER_TEMP/sec-scan.log"
           : > "$log"
-          # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
-          # user's home, keys, agent socket and docker socket are not visible;
-          # only the named non-secret variables below are passed in.
+          # Hardened, ephemeral: the workspace (read-only) and the trusted base-branch
+          # config (read-only) are the ONLY mounts; the host user's home, keys, agent
+          # socket and docker socket are not visible; only the named non-secret
+          # variables below are passed in.
           docker run -d --rm --name "$name" \
             --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
             --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 1024 --memory 4g --stop-timeout 1 \
             --user "$(id -u):$(id -g)" \
-            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$GITHUB_WORKSPACE:/work:ro" -v "$RUNNER_TEMP/sec-base:/base:ro" -w /work \
             -e HOME=/tmp/home -e PYTHONSAFEPATH=1 -e PYTHONDONTWRITEBYTECODE=1 \
+            -e SEC_WORK=/work -e SEC_BASE=/base \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
             -e EVENT_NAME -e PR_BASE_SHA -e PR_HEAD_SHA -e PUSH_BEFORE -e HEAD_SHA \
             "$IMAGE" sleep 7200 > /dev/null
@@ -187,7 +247,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
-            echo "::error::gitleaks failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
+            echo "::error::gitleaks failed (exit $rc). See the job summary and log; exceptions come from the base branch, see docs/runbooks/ci-security-scanning.md."
             exit 1
           fi
 
@@ -197,7 +257,7 @@ jobs:
           if [ -f "$RUNNER_TEMP/sec-container-name" ] && command -v docker >/dev/null 2>&1; then
             docker rm -f "$(cat "$RUNNER_TEMP/sec-container-name")" >/dev/null 2>&1 || true
           fi
-          rm -f "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-phase1.sh" "$RUNNER_TEMP/sec-phase2.sh" "$RUNNER_TEMP/sec-scan.log"
+          rm -rf "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-phase1.sh" "$RUNNER_TEMP/sec-phase2.sh" "$RUNNER_TEMP/sec-scan.log" "$RUNNER_TEMP/sec-base"
 
   osv-scanner:
     name: osv-scanner (lockfiles)
@@ -214,6 +274,38 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Fetch trusted scanner config (base branch / previous tip)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+          path: .sec-base
+          fetch-depth: 1
+          sparse-checkout: |
+            /.gitleaks.toml
+            /.gitleaksignore
+            /osv-scanner.toml
+            /.semgrepignore
+            /.bandit
+            /.security/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Stage trusted scanner config
+        run: |
+          set -euo pipefail
+          # Scanner exceptions and settings are read from the BASE branch for pull
+          # requests and from the previous tip for pushes, never from the commit
+          # being scanned, so a change cannot silence its own scan. (Schedule and
+          # manual runs use the checked-out commit, which is already merged.)
+          dest="$RUNNER_TEMP/sec-base"
+          rm -rf "$dest"; mkdir -p "$dest"
+          src="$GITHUB_WORKSPACE/.sec-base"
+          for p in .gitleaks.toml .gitleaksignore osv-scanner.toml .semgrepignore .bandit .security; do
+            if [ -e "$src/$p" ] && [ ! -L "$src/$p" ]; then cp -R "$src/$p" "$dest/$p"; fi
+          done
+          find "$dest" -type l -delete
+          rm -rf "$GITHUB_WORKSPACE/.sec-base"
 
       - name: Run osv-scanner in a throwaway container
         env:
@@ -257,11 +349,18 @@ jobs:
           set -euo pipefail
           reports=/tmp/reports
           tools=/tmp/sec
+          work="${SEC_WORK:-/work}"
+          base="${SEC_BASE:-/base}"
+          cd "$work"
           # Exit 0 = clean, 1 = vulnerabilities, 128 = no lockfiles. Reviewed exceptions
-          # live in the repo's osv-scanner.toml (IgnoredVulns + reason). This job keeps
-          # network access: it queries osv.dev / deps.dev.
+          # live in osv-scanner.toml (IgnoredVulns + reason) on the BASE branch. --config
+          # overrides every per-directory osv-scanner.toml a PR could add, and --no-ignore
+          # stops a PR hiding a lockfile through .gitignore. This job keeps network access:
+          # it queries osv.dev / deps.dev.
+          cfg="$base/osv-scanner.toml"
+          if [ ! -f "$cfg" ]; then : > /tmp/osv-empty.toml; cfg=/tmp/osv-empty.toml; fi
           rc=0
-          "$tools/osv-scanner" scan source -r \
+          "$tools/osv-scanner" scan source -r --no-ignore --config "$cfg" \
             --format json --output-file "$reports/osv.json" --verbosity warn . || rc=$?
           echo "### osv-scanner" >> /tmp/summary.md
           python3 -I - "$reports/osv.json" "$rc" <<'PY' | tee -a /tmp/summary.md
@@ -312,16 +411,18 @@ jobs:
           PHASE2
           log="$RUNNER_TEMP/sec-scan.log"
           : > "$log"
-          # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
-          # user's home, keys, agent socket and docker socket are not visible;
-          # only the named non-secret variables below are passed in.
+          # Hardened, ephemeral: the workspace (read-only) and the trusted base-branch
+          # config (read-only) are the ONLY mounts; the host user's home, keys, agent
+          # socket and docker socket are not visible; only the named non-secret
+          # variables below are passed in.
           docker run -d --rm --name "$name" \
             --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
             --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 1024 --memory 4g --stop-timeout 1 \
             --user "$(id -u):$(id -g)" \
-            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$GITHUB_WORKSPACE:/work:ro" -v "$RUNNER_TEMP/sec-base:/base:ro" -w /work \
             -e HOME=/tmp/home -e PYTHONSAFEPATH=1 -e PYTHONDONTWRITEBYTECODE=1 \
+            -e SEC_WORK=/work -e SEC_BASE=/base \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
              \
             "$IMAGE" sleep 7200 > /dev/null
@@ -345,7 +446,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
-            echo "::error::osv-scanner failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
+            echo "::error::osv-scanner failed (exit $rc). See the job summary and log; exceptions come from the base branch, see docs/runbooks/ci-security-scanning.md."
             exit 1
           fi
 
@@ -355,7 +456,7 @@ jobs:
           if [ -f "$RUNNER_TEMP/sec-container-name" ] && command -v docker >/dev/null 2>&1; then
             docker rm -f "$(cat "$RUNNER_TEMP/sec-container-name")" >/dev/null 2>&1 || true
           fi
-          rm -f "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-phase1.sh" "$RUNNER_TEMP/sec-phase2.sh" "$RUNNER_TEMP/sec-scan.log"
+          rm -rf "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-phase1.sh" "$RUNNER_TEMP/sec-phase2.sh" "$RUNNER_TEMP/sec-scan.log" "$RUNNER_TEMP/sec-base"
 
   pip-audit:
     name: pip-audit (Python requirements)
@@ -372,6 +473,38 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Fetch trusted scanner config (base branch / previous tip)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+          path: .sec-base
+          fetch-depth: 1
+          sparse-checkout: |
+            /.gitleaks.toml
+            /.gitleaksignore
+            /osv-scanner.toml
+            /.semgrepignore
+            /.bandit
+            /.security/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Stage trusted scanner config
+        run: |
+          set -euo pipefail
+          # Scanner exceptions and settings are read from the BASE branch for pull
+          # requests and from the previous tip for pushes, never from the commit
+          # being scanned, so a change cannot silence its own scan. (Schedule and
+          # manual runs use the checked-out commit, which is already merged.)
+          dest="$RUNNER_TEMP/sec-base"
+          rm -rf "$dest"; mkdir -p "$dest"
+          src="$GITHUB_WORKSPACE/.sec-base"
+          for p in .gitleaks.toml .gitleaksignore osv-scanner.toml .semgrepignore .bandit .security; do
+            if [ -e "$src/$p" ] && [ ! -L "$src/$p" ]; then cp -R "$src/$p" "$dest/$p"; fi
+          done
+          find "$dest" -type l -delete
+          rm -rf "$GITHUB_WORKSPACE/.sec-base"
 
       - name: Run pip-audit in a throwaway container
         env:
@@ -471,6 +604,9 @@ jobs:
           set -euo pipefail
           reports=/tmp/reports
           tools=/tmp/sec
+          work="${SEC_WORK:-/work}"
+          base="${SEC_BASE:-/base}"
+          cd "$work"
           echo "### pip-audit" >> /tmp/summary.md
           git ls-files -- ':(glob)**/requirements*.txt' ':(glob)**/requirements/*.txt' > /tmp/reqs.list
           if [ ! -s /tmp/reqs.list ]; then
@@ -478,11 +614,12 @@ jobs:
             exit 0
           fi
           ignore_args=()
-          if [ -f .security/pip-audit-ignore.txt ]; then
+          # Reviewed exceptions come from the BASE branch ($base), never the PR head.
+          if [ -f "$base/.security/pip-audit-ignore.txt" ]; then
             while IFS= read -r line; do
               id="${line%%#*}"; id="$(echo "$id" | tr -d '[:space:]')"
               if [ -n "$id" ]; then ignore_args+=(--ignore-vuln "$id"); fi
-            done < .security/pip-audit-ignore.txt
+            done < "$base/.security/pip-audit-ignore.txt"
           fi
           # Fully pinned files only (--no-deps --disable-pip: nothing is installed or built).
           # This job keeps network access: it queries the PyPI / OSV advisory services.
@@ -506,8 +643,8 @@ jobs:
             then
               # Fail closed: an unpinned file is only accepted when it is listed (with a
               # reason) in the reviewed exceptions file.
-              if [ -f .security/pip-audit-unpinned-ok.txt ] \
-                 && grep -qxF "$f" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' .security/pip-audit-unpinned-ok.txt); then
+              if [ -f "$base/.security/pip-audit-unpinned-ok.txt" ] \
+                 && grep -qxF "$f" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$base/.security/pip-audit-unpinned-ok.txt"); then
                 echo "- accepted unpinned (reviewed exception, osv-scanner still covers it): \`$f\`" | tee -a /tmp/summary.md
               else
                 errors=$((errors + 1))
@@ -536,27 +673,29 @@ jobs:
             fi
           done < /tmp/reqs.list
           if [ "$errors" -gt 0 ]; then
-            echo "ERROR: pip-audit failed on $errors file(s): pin the requirements (pip-compile) or add the path to .security/pip-audit-unpinned-ok.txt with a reason."
+            echo "ERROR: pip-audit failed on $errors file(s): pin the requirements (pip-compile) or add the path to .security/pip-audit-unpinned-ok.txt on the base branch with a reason."
             exit 1
           fi
           if [ "$vuln" -gt 0 ]; then
-            echo "ERROR: pip-audit found known vulnerabilities in $vuln file(s). Upgrade, or record a reviewed exception in .security/pip-audit-ignore.txt."
+            echo "ERROR: pip-audit found known vulnerabilities in $vuln file(s). Upgrade, or record a reviewed exception in .security/pip-audit-ignore.txt on the base branch."
             exit 1
           fi
 
           PHASE2
           log="$RUNNER_TEMP/sec-scan.log"
           : > "$log"
-          # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
-          # user's home, keys, agent socket and docker socket are not visible;
-          # only the named non-secret variables below are passed in.
+          # Hardened, ephemeral: the workspace (read-only) and the trusted base-branch
+          # config (read-only) are the ONLY mounts; the host user's home, keys, agent
+          # socket and docker socket are not visible; only the named non-secret
+          # variables below are passed in.
           docker run -d --rm --name "$name" \
             --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
             --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 1024 --memory 4g --stop-timeout 1 \
             --user "$(id -u):$(id -g)" \
-            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$GITHUB_WORKSPACE:/work:ro" -v "$RUNNER_TEMP/sec-base:/base:ro" -w /work \
             -e HOME=/tmp/home -e PYTHONSAFEPATH=1 -e PYTHONDONTWRITEBYTECODE=1 \
+            -e SEC_WORK=/work -e SEC_BASE=/base \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
              \
             "$IMAGE" sleep 7200 > /dev/null
@@ -580,7 +719,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
-            echo "::error::pip-audit failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
+            echo "::error::pip-audit failed (exit $rc). See the job summary and log; exceptions come from the base branch, see docs/runbooks/ci-security-scanning.md."
             exit 1
           fi
 
@@ -590,7 +729,7 @@ jobs:
           if [ -f "$RUNNER_TEMP/sec-container-name" ] && command -v docker >/dev/null 2>&1; then
             docker rm -f "$(cat "$RUNNER_TEMP/sec-container-name")" >/dev/null 2>&1 || true
           fi
-          rm -f "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-phase1.sh" "$RUNNER_TEMP/sec-phase2.sh" "$RUNNER_TEMP/sec-scan.log"
+          rm -rf "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-phase1.sh" "$RUNNER_TEMP/sec-phase2.sh" "$RUNNER_TEMP/sec-scan.log" "$RUNNER_TEMP/sec-base"
 
   semgrep:
     name: semgrep (p/security-audit)
@@ -607,6 +746,38 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Fetch trusted scanner config (base branch / previous tip)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+          path: .sec-base
+          fetch-depth: 1
+          sparse-checkout: |
+            /.gitleaks.toml
+            /.gitleaksignore
+            /osv-scanner.toml
+            /.semgrepignore
+            /.bandit
+            /.security/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Stage trusted scanner config
+        run: |
+          set -euo pipefail
+          # Scanner exceptions and settings are read from the BASE branch for pull
+          # requests and from the previous tip for pushes, never from the commit
+          # being scanned, so a change cannot silence its own scan. (Schedule and
+          # manual runs use the checked-out commit, which is already merged.)
+          dest="$RUNNER_TEMP/sec-base"
+          rm -rf "$dest"; mkdir -p "$dest"
+          src="$GITHUB_WORKSPACE/.sec-base"
+          for p in .gitleaks.toml .gitleaksignore osv-scanner.toml .semgrepignore .bandit .security; do
+            if [ -e "$src/$p" ] && [ ! -L "$src/$p" ]; then cp -R "$src/$p" "$dest/$p"; fi
+          done
+          find "$dest" -type l -delete
+          rm -rf "$GITHUB_WORKSPACE/.sec-base"
 
       - name: Run semgrep in a throwaway container
         env:
@@ -814,19 +985,32 @@ jobs:
           set -euo pipefail
           reports=/tmp/reports
           tools=/tmp/sec
+          work="${SEC_WORK:-/work}"
+          base="${SEC_BASE:-/base}"
+          cd "$work"
           exclude_args=()
-          if [ -f .security/semgrep-ignore-rules.txt ]; then
+          if [ -f "$base/.security/semgrep-ignore-rules.txt" ]; then
             while IFS= read -r line; do
               id="${line%%#*}"; id="$(echo "$id" | tr -d '[:space:]')"
               if [ -n "$id" ]; then exclude_args+=(--exclude-rule "$id"); fi
-            done < .security/semgrep-ignore-rules.txt
+            done < "$base/.security/semgrep-ignore-rules.txt"
           fi
-          # Reviewed exceptions: .semgrepignore (paths), `# nosemgrep: <rule-id>` (lines),
-          # .security/semgrep-ignore-rules.txt (rule ids). Exit 1 = findings.
+          # SEC-082: reviewed exceptions come from the BASE branch only: .semgrepignore
+          # (paths), .security/semgrep-ignore-rules.txt (rule ids). Inline `nosemgrep`
+          # comments are disabled (--disable-nosem). Semgrep reads .semgrepignore and
+          # .gitignore from the scanned tree, so the tree is copied from the git index
+          # (tracked files only) without any .semgrepignore/.gitignore, and the base
+          # .semgrepignore, if any, is placed at its root. Exit 1 = findings.
+          scan=/tmp/scan
+          rm -rf "$scan"; mkdir -p "$scan"
+          git ls-files -z -- ':(exclude,glob)**/.gitignore' ':(exclude,glob)**/.semgrepignore' \
+            | tar --null -T - -c -f - | tar -x -C "$scan"
+          if [ -f "$base/.semgrepignore" ]; then cp "$base/.semgrepignore" "$scan/.semgrepignore"; fi
+          cd "$scan"
           rc=0
           "$tools/venv/bin/semgrep" scan \
             --config "$tools/security-audit.yml" --severity ERROR --error \
-            --metrics=off --disable-version-check --strict --quiet \
+            --metrics=off --disable-version-check --strict --quiet --disable-nosem \
             ${exclude_args[@]+"${exclude_args[@]}"} \
             --json-output "$reports/semgrep.json" . || rc=$?
           echo "### semgrep" >> /tmp/summary.md
@@ -855,16 +1039,18 @@ jobs:
           PHASE2
           log="$RUNNER_TEMP/sec-scan.log"
           : > "$log"
-          # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
-          # user's home, keys, agent socket and docker socket are not visible;
-          # only the named non-secret variables below are passed in.
+          # Hardened, ephemeral: the workspace (read-only) and the trusted base-branch
+          # config (read-only) are the ONLY mounts; the host user's home, keys, agent
+          # socket and docker socket are not visible; only the named non-secret
+          # variables below are passed in.
           docker run -d --rm --name "$name" \
             --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
             --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 1024 --memory 4g --stop-timeout 1 \
             --user "$(id -u):$(id -g)" \
-            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$GITHUB_WORKSPACE:/work:ro" -v "$RUNNER_TEMP/sec-base:/base:ro" -w /work \
             -e HOME=/tmp/home -e PYTHONSAFEPATH=1 -e PYTHONDONTWRITEBYTECODE=1 \
+            -e SEC_WORK=/work -e SEC_BASE=/base \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
              \
             "$IMAGE" sleep 7200 > /dev/null
@@ -903,7 +1089,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
-            echo "::error::semgrep failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
+            echo "::error::semgrep failed (exit $rc). See the job summary and log; exceptions come from the base branch, see docs/runbooks/ci-security-scanning.md."
             exit 1
           fi
 
@@ -913,7 +1099,7 @@ jobs:
           if [ -f "$RUNNER_TEMP/sec-container-name" ] && command -v docker >/dev/null 2>&1; then
             docker rm -f "$(cat "$RUNNER_TEMP/sec-container-name")" >/dev/null 2>&1 || true
           fi
-          rm -f "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-phase1.sh" "$RUNNER_TEMP/sec-phase2.sh" "$RUNNER_TEMP/sec-scan.log"
+          rm -rf "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-phase1.sh" "$RUNNER_TEMP/sec-phase2.sh" "$RUNNER_TEMP/sec-scan.log" "$RUNNER_TEMP/sec-base"
 
   bandit:
     name: bandit (Python code)
@@ -930,6 +1116,38 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Fetch trusted scanner config (base branch / previous tip)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+          path: .sec-base
+          fetch-depth: 1
+          sparse-checkout: |
+            /.gitleaks.toml
+            /.gitleaksignore
+            /osv-scanner.toml
+            /.semgrepignore
+            /.bandit
+            /.security/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Stage trusted scanner config
+        run: |
+          set -euo pipefail
+          # Scanner exceptions and settings are read from the BASE branch for pull
+          # requests and from the previous tip for pushes, never from the commit
+          # being scanned, so a change cannot silence its own scan. (Schedule and
+          # manual runs use the checked-out commit, which is already merged.)
+          dest="$RUNNER_TEMP/sec-base"
+          rm -rf "$dest"; mkdir -p "$dest"
+          src="$GITHUB_WORKSPACE/.sec-base"
+          for p in .gitleaks.toml .gitleaksignore osv-scanner.toml .semgrepignore .bandit .security; do
+            if [ -e "$src/$p" ] && [ ! -L "$src/$p" ]; then cp -R "$src/$p" "$dest/$p"; fi
+          done
+          find "$dest" -type l -delete
+          rm -rf "$GITHUB_WORKSPACE/.sec-base"
 
       - name: Run bandit in a throwaway container
         env:
@@ -979,6 +1197,9 @@ jobs:
           set -euo pipefail
           reports=/tmp/reports
           tools=/tmp/sec
+          work="${SEC_WORK:-/work}"
+          base="${SEC_BASE:-/base}"
+          cd "$work"
           echo "### bandit" >> /tmp/summary.md
           if [ -z "$(git ls-files -- ':(glob)**/*.py' | head -n 1)" ]; then
             echo "No Python files; bandit skipped." | tee -a /tmp/summary.md
@@ -989,13 +1210,17 @@ jobs:
           while IFS= read -r d; do
             if [ -n "$d" ]; then excludes="$excludes,./${d%/}"; fi
           done < <(git ls-files --others --ignored --exclude-standard --directory)
+          # SEC-082: all bandit settings come from the BASE branch. `# nosec` is ignored,
+          # and --ini/-c are always passed explicitly so a PR-added .bandit (auto-loaded
+          # from the scan root) or config cannot skip tests. Reviewed exceptions:
+          # .security/bandit-baseline.json, .security/bandit.yaml, .bandit on the base branch.
           extra=()
-          if [ -f .security/bandit-baseline.json ]; then extra+=(-b .security/bandit-baseline.json); fi
-          if [ -f .security/bandit.yaml ]; then extra+=(-c .security/bandit.yaml); fi
-          # Reviewed exceptions: `# nosec Bxxx` (lines) or .security/bandit-baseline.json.
+          if [ -f "$base/.security/bandit-baseline.json" ]; then extra+=(-b "$base/.security/bandit-baseline.json"); fi
+          if [ -f "$base/.security/bandit.yaml" ]; then cfg="$base/.security/bandit.yaml"; else printf 'skips: []\n' > /tmp/bandit-empty.yaml; cfg=/tmp/bandit-empty.yaml; fi
+          if [ -f "$base/.bandit" ]; then ini="$base/.bandit"; else : > /tmp/bandit-empty.ini; ini=/tmp/bandit-empty.ini; fi
           rc=0
           "$tools/venv/bin/bandit" -r . \
-            --severity-level high -x "$excludes" \
+            --severity-level high -x "$excludes" --ignore-nosec -c "$cfg" --ini "$ini" \
             ${extra[@]+"${extra[@]}"} \
             -f json -o "$reports/bandit.json" -q || rc=$?
           python3 -I - "$reports/bandit.json" "$rc" <<'PY' | tee -a /tmp/summary.md
@@ -1023,16 +1248,18 @@ jobs:
           PHASE2
           log="$RUNNER_TEMP/sec-scan.log"
           : > "$log"
-          # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
-          # user's home, keys, agent socket and docker socket are not visible;
-          # only the named non-secret variables below are passed in.
+          # Hardened, ephemeral: the workspace (read-only) and the trusted base-branch
+          # config (read-only) are the ONLY mounts; the host user's home, keys, agent
+          # socket and docker socket are not visible; only the named non-secret
+          # variables below are passed in.
           docker run -d --rm --name "$name" \
             --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
             --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 1024 --memory 4g --stop-timeout 1 \
             --user "$(id -u):$(id -g)" \
-            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$GITHUB_WORKSPACE:/work:ro" -v "$RUNNER_TEMP/sec-base:/base:ro" -w /work \
             -e HOME=/tmp/home -e PYTHONSAFEPATH=1 -e PYTHONDONTWRITEBYTECODE=1 \
+            -e SEC_WORK=/work -e SEC_BASE=/base \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
              \
             "$IMAGE" sleep 7200 > /dev/null
@@ -1071,7 +1298,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
-            echo "::error::bandit failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
+            echo "::error::bandit failed (exit $rc). See the job summary and log; exceptions come from the base branch, see docs/runbooks/ci-security-scanning.md."
             exit 1
           fi
 
@@ -1081,7 +1308,7 @@ jobs:
           if [ -f "$RUNNER_TEMP/sec-container-name" ] && command -v docker >/dev/null 2>&1; then
             docker rm -f "$(cat "$RUNNER_TEMP/sec-container-name")" >/dev/null 2>&1 || true
           fi
-          rm -f "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-phase1.sh" "$RUNNER_TEMP/sec-phase2.sh" "$RUNNER_TEMP/sec-scan.log"
+          rm -rf "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-phase1.sh" "$RUNNER_TEMP/sec-phase2.sh" "$RUNNER_TEMP/sec-scan.log" "$RUNNER_TEMP/sec-base"
 
   result:
     name: security-scan result
@@ -1095,21 +1322,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Require every scan to have passed (in a throwaway container, no mounts)
+      - name: Require every scan to have passed
         env:
-          IMAGE: docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          set -euo pipefail
-          case "$IMAGE" in
-            *@sha256:????????????????????????????????????????????????????????????????) ;;
-            *) echo "::error::scanner image must be pinned by @sha256 digest"; exit 1 ;;
-          esac
-          docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
-            -e RESULTS "$IMAGE" bash -c '
-              echo "scan results: $RESULTS"
-              for r in $RESULTS; do
-                if [ "$r" != "success" ]; then echo "a security scan did not pass ($r)"; exit 1; fi
-              done
-              echo "All security scans passed."'
+          # Only the job results (fixed words) are looked at; no repo content is read.
+          echo "scan results: $RESULTS"
+          for r in $RESULTS; do
+            if [ "$r" != "success" ]; then echo "a security scan did not pass ($r)"; exit 1; fi
+          done
+          echo "All security scans passed."
