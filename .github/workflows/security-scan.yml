@@ -1,12 +1,13 @@
 # Vendored copy of cortex-mesh/cortex-mesh .github/workflows/security-scan.yml
-# at commit b5e6168eb52a59e82945ecc049655f72b37b0854
+# at commit a836763adf6107261486ce9f1cde8c08b07feadf
 # (ADR-012). A public repo cannot call a private repo's reusable workflow, so
 # the jobs are copied here with fixed triggers and inputs.
 # Public repos get GitHub-hosted runners for free, so this uses ubuntu-latest.
 # Keep it in sync with the shared workflow by hand; do not edit the scan logic here.
 #
 # Every scanner runs inside a throwaway, digest-pinned `docker run --rm` container
-# with only the workspace mounted read-only: no keys, no secrets, no GITHUB_TOKEN.
+# with only the workspace and the trusted base-branch scanner config mounted read-only:
+# no keys, no secrets, no GITHUB_TOKEN.
 # Fails on any real secret and on any High/Critical finding.
 name: Security scan
 
@@ -22,6 +23,10 @@ on:
 # Read-only. Nothing in this workflow needs more.
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 concurrency:
   group: security-scan-${{ github.event_name }}-${{ github.ref }}
@@ -67,9 +72,29 @@ jobs:
           # requests and from the previous tip for pushes, never from the commit
           # being scanned, so a change cannot silence its own scan. (Schedule and
           # manual runs use the checked-out commit, which is already merged.)
+          src="$GITHUB_WORKSPACE/.sec-base"
+          # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
+          # see its content. Fail closed unless the BASE branch lists the path in
+          # .security/submodules-ok.txt (that path is then NOT scanned).
+          okfile="$src/.security/submodules-ok.txt"
+          sm_bad=0
+          while IFS= read -r -d '' rec; do
+            case "$rec" in
+              160000\ *)
+                sm_path="${rec#*$'\t'}"
+                sm_safe="$(printf '%s' "$sm_path" | tr -c 'A-Za-z0-9._/-' '?')"
+                if [ -f "$okfile" ] && [ ! -L "$okfile" ] \
+                   && grep -qxF -- "$sm_path" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$okfile"); then
+                  echo "note: submodule $sm_safe is allow-listed on the base branch and is not scanned"
+                else
+                  echo "::error::submodule $sm_safe is not scanned (its content is not checked out); remove it, or list the path in .security/submodules-ok.txt on the base branch"
+                  sm_bad=1
+                fi ;;
+            esac
+          done < <(git -C "$GITHUB_WORKSPACE" ls-files -s -z)
+          [ "$sm_bad" = 0 ] || exit 1
           dest="$RUNNER_TEMP/sec-base"
           rm -rf "$dest"; mkdir -p "$dest"
-          src="$GITHUB_WORKSPACE/.sec-base"
           for p in .gitleaks.toml .gitleaksignore osv-scanner.toml .semgrepignore .bandit .security; do
             if [ -e "$src/$p" ] && [ ! -L "$src/$p" ]; then cp -R "$src/$p" "$dest/$p"; fi
           done
@@ -298,9 +323,29 @@ jobs:
           # requests and from the previous tip for pushes, never from the commit
           # being scanned, so a change cannot silence its own scan. (Schedule and
           # manual runs use the checked-out commit, which is already merged.)
+          src="$GITHUB_WORKSPACE/.sec-base"
+          # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
+          # see its content. Fail closed unless the BASE branch lists the path in
+          # .security/submodules-ok.txt (that path is then NOT scanned).
+          okfile="$src/.security/submodules-ok.txt"
+          sm_bad=0
+          while IFS= read -r -d '' rec; do
+            case "$rec" in
+              160000\ *)
+                sm_path="${rec#*$'\t'}"
+                sm_safe="$(printf '%s' "$sm_path" | tr -c 'A-Za-z0-9._/-' '?')"
+                if [ -f "$okfile" ] && [ ! -L "$okfile" ] \
+                   && grep -qxF -- "$sm_path" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$okfile"); then
+                  echo "note: submodule $sm_safe is allow-listed on the base branch and is not scanned"
+                else
+                  echo "::error::submodule $sm_safe is not scanned (its content is not checked out); remove it, or list the path in .security/submodules-ok.txt on the base branch"
+                  sm_bad=1
+                fi ;;
+            esac
+          done < <(git -C "$GITHUB_WORKSPACE" ls-files -s -z)
+          [ "$sm_bad" = 0 ] || exit 1
           dest="$RUNNER_TEMP/sec-base"
           rm -rf "$dest"; mkdir -p "$dest"
-          src="$GITHUB_WORKSPACE/.sec-base"
           for p in .gitleaks.toml .gitleaksignore osv-scanner.toml .semgrepignore .bandit .security; do
             if [ -e "$src/$p" ] && [ ! -L "$src/$p" ]; then cp -R "$src/$p" "$dest/$p"; fi
           done
@@ -497,9 +542,29 @@ jobs:
           # requests and from the previous tip for pushes, never from the commit
           # being scanned, so a change cannot silence its own scan. (Schedule and
           # manual runs use the checked-out commit, which is already merged.)
+          src="$GITHUB_WORKSPACE/.sec-base"
+          # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
+          # see its content. Fail closed unless the BASE branch lists the path in
+          # .security/submodules-ok.txt (that path is then NOT scanned).
+          okfile="$src/.security/submodules-ok.txt"
+          sm_bad=0
+          while IFS= read -r -d '' rec; do
+            case "$rec" in
+              160000\ *)
+                sm_path="${rec#*$'\t'}"
+                sm_safe="$(printf '%s' "$sm_path" | tr -c 'A-Za-z0-9._/-' '?')"
+                if [ -f "$okfile" ] && [ ! -L "$okfile" ] \
+                   && grep -qxF -- "$sm_path" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$okfile"); then
+                  echo "note: submodule $sm_safe is allow-listed on the base branch and is not scanned"
+                else
+                  echo "::error::submodule $sm_safe is not scanned (its content is not checked out); remove it, or list the path in .security/submodules-ok.txt on the base branch"
+                  sm_bad=1
+                fi ;;
+            esac
+          done < <(git -C "$GITHUB_WORKSPACE" ls-files -s -z)
+          [ "$sm_bad" = 0 ] || exit 1
           dest="$RUNNER_TEMP/sec-base"
           rm -rf "$dest"; mkdir -p "$dest"
-          src="$GITHUB_WORKSPACE/.sec-base"
           for p in .gitleaks.toml .gitleaksignore osv-scanner.toml .semgrepignore .bandit .security; do
             if [ -e "$src/$p" ] && [ ! -L "$src/$p" ]; then cp -R "$src/$p" "$dest/$p"; fi
           done
@@ -770,9 +835,29 @@ jobs:
           # requests and from the previous tip for pushes, never from the commit
           # being scanned, so a change cannot silence its own scan. (Schedule and
           # manual runs use the checked-out commit, which is already merged.)
+          src="$GITHUB_WORKSPACE/.sec-base"
+          # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
+          # see its content. Fail closed unless the BASE branch lists the path in
+          # .security/submodules-ok.txt (that path is then NOT scanned).
+          okfile="$src/.security/submodules-ok.txt"
+          sm_bad=0
+          while IFS= read -r -d '' rec; do
+            case "$rec" in
+              160000\ *)
+                sm_path="${rec#*$'\t'}"
+                sm_safe="$(printf '%s' "$sm_path" | tr -c 'A-Za-z0-9._/-' '?')"
+                if [ -f "$okfile" ] && [ ! -L "$okfile" ] \
+                   && grep -qxF -- "$sm_path" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$okfile"); then
+                  echo "note: submodule $sm_safe is allow-listed on the base branch and is not scanned"
+                else
+                  echo "::error::submodule $sm_safe is not scanned (its content is not checked out); remove it, or list the path in .security/submodules-ok.txt on the base branch"
+                  sm_bad=1
+                fi ;;
+            esac
+          done < <(git -C "$GITHUB_WORKSPACE" ls-files -s -z)
+          [ "$sm_bad" = 0 ] || exit 1
           dest="$RUNNER_TEMP/sec-base"
           rm -rf "$dest"; mkdir -p "$dest"
-          src="$GITHUB_WORKSPACE/.sec-base"
           for p in .gitleaks.toml .gitleaksignore osv-scanner.toml .semgrepignore .bandit .security; do
             if [ -e "$src/$p" ] && [ ! -L "$src/$p" ]; then cp -R "$src/$p" "$dest/$p"; fi
           done
@@ -1140,9 +1225,29 @@ jobs:
           # requests and from the previous tip for pushes, never from the commit
           # being scanned, so a change cannot silence its own scan. (Schedule and
           # manual runs use the checked-out commit, which is already merged.)
+          src="$GITHUB_WORKSPACE/.sec-base"
+          # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
+          # see its content. Fail closed unless the BASE branch lists the path in
+          # .security/submodules-ok.txt (that path is then NOT scanned).
+          okfile="$src/.security/submodules-ok.txt"
+          sm_bad=0
+          while IFS= read -r -d '' rec; do
+            case "$rec" in
+              160000\ *)
+                sm_path="${rec#*$'\t'}"
+                sm_safe="$(printf '%s' "$sm_path" | tr -c 'A-Za-z0-9._/-' '?')"
+                if [ -f "$okfile" ] && [ ! -L "$okfile" ] \
+                   && grep -qxF -- "$sm_path" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$okfile"); then
+                  echo "note: submodule $sm_safe is allow-listed on the base branch and is not scanned"
+                else
+                  echo "::error::submodule $sm_safe is not scanned (its content is not checked out); remove it, or list the path in .security/submodules-ok.txt on the base branch"
+                  sm_bad=1
+                fi ;;
+            esac
+          done < <(git -C "$GITHUB_WORKSPACE" ls-files -s -z)
+          [ "$sm_bad" = 0 ] || exit 1
           dest="$RUNNER_TEMP/sec-base"
           rm -rf "$dest"; mkdir -p "$dest"
-          src="$GITHUB_WORKSPACE/.sec-base"
           for p in .gitleaks.toml .gitleaksignore osv-scanner.toml .semgrepignore .bandit .security; do
             if [ -e "$src/$p" ] && [ ! -L "$src/$p" ]; then cp -R "$src/$p" "$dest/$p"; fi
           done
