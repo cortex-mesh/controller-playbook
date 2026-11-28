@@ -1,5 +1,5 @@
 # Vendored copy of cortex-mesh/cortex-mesh .github/workflows/security-scan.yml
-# at commit 31c7cb965d975c4d6204354aacdd21dc1bb59ad4
+# at commit e223ec83408ed92dfc6a58293bf2c7670c138d24
 # (ADR-012). A public repo cannot call a private repo's reusable workflow, so
 # the jobs are copied here with fixed triggers and inputs.
 # Public repos get GitHub-hosted runners for free, so this uses ubuntu-latest.
@@ -56,7 +56,7 @@ jobs:
           set -euo pipefail
           case "$IMAGE" in
             *@sha256:????????????????????????????????????????????????????????????????) ;;
-            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+            *) echo "::error::scanner image must be pinned by @sha256 digest"; exit 1 ;;
           esac
           if ! command -v docker >/dev/null 2>&1; then
             echo "::error::no docker CLI on this runner; scan jobs only run in a container"
@@ -77,7 +77,7 @@ jobs:
           esac
           curl -fsSL --retry 3 --max-time 120 -o "$tools/gitleaks.tar.gz" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${asset}.tar.gz"
-          SUM_FILE="$tools/gitleaks.tar.gz" SUM_WANT="$sha" python3 - <<'PY'
+          SUM_FILE="$tools/gitleaks.tar.gz" SUM_WANT="$sha" python3 -I - <<'PY'
           import hashlib, os, sys
           got = hashlib.sha256(open(os.environ["SUM_FILE"], "rb").read()).hexdigest()
           if got != os.environ["SUM_WANT"]:
@@ -91,7 +91,6 @@ jobs:
           set -euo pipefail
           reports=/tmp/reports
           tools=/tmp/sec
-          trap 'echo "===SUMMARY-BEGIN==="; cat /tmp/summary.md; echo "===SUMMARY-END==="' EXIT
           # PR: base..head. Push: before..sha. Anything else (or a new branch, or a force
           # push whose old tip is gone): full history reachable from HEAD.
           range="--full-history HEAD"
@@ -116,7 +115,7 @@ jobs:
             echo "### gitleaks"
             echo "range: \`$range\`"
           } >> /tmp/summary.md
-          python3 - "$reports/gitleaks.json" "$rc" <<'PY' | tee -a /tmp/summary.md
+          python3 -I - "$reports/gitleaks.json" "$rc" <<'PY' | tee -a /tmp/summary.md
           import json, os, sys
           path, rc = sys.argv[1], int(sys.argv[2])
           findings = []
@@ -143,25 +142,25 @@ jobs:
           # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
           # user's home, keys, agent socket and docker socket are not visible;
           # only the named non-secret variables below are passed in.
-          docker run -d --name "$name" \
+          docker run -d --rm --name "$name" \
             --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
             --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 1024 --memory 4g --stop-timeout 1 \
             --user "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
-            -e HOME=/tmp/home \
+            -e HOME=/tmp/home -e PYTHONSAFEPATH=1 -e PYTHONDONTWRITEBYTECODE=1 \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
             -e EVENT_NAME -e PR_BASE_SHA -e PR_HEAD_SHA -e PUSH_BEFORE -e HEAD_SHA \
             "$IMAGE" sleep 7200 > /dev/null
           # Phase 1: install tools (network on).
           rc=0
-          docker exec "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase1.sh")" 2>&1 \
-            | sed -e 's/^::/ ::/' | tee -a "$log" || rc=$?
+          docker exec -w /tmp "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase1.sh")" 2>&1 \
+            | tr '\r' ' ' | sed -e 's/^::/ ::/' -e 's/^##\[/ ##[/' | tee -a "$log" || rc=$?
           # This scanner needs no network once its tools are installed: cut the
           # container off from every network and prove it before touching repo content.
           if [ "$rc" -eq 0 ]; then
             docker network disconnect bridge "$name"
-            if docker exec "$name" python3 -c 'import socket, sys
+            if docker exec "$name" python3 -I -c 'import socket, sys
           s = socket.socket(); s.settimeout(4)
           try:
               s.connect(("1.1.1.1", 443)); sys.exit(1)
@@ -175,9 +174,11 @@ jobs:
           # Phase 2: scan.
           if [ "$rc" -eq 0 ]; then
             docker exec "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase2.sh")" 2>&1 \
-              | sed -e 's/^::/ ::/' | tee -a "$log" || rc=$?
+              | tr '\r' ' ' | sed -e 's/^::/ ::/' -e 's/^##\[/ ##[/' | tee -a "$log" || rc=$?
           fi
-          awk '/^===SUMMARY-END===$/{f=0} f{print} /^===SUMMARY-BEGIN===$/{f=1}' "$log" >> "$GITHUB_STEP_SUMMARY"
+          # The summary is data copied out of the container into a file, never
+          # echoed to the runner command channel.
+          docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr '\r' ' ' >> "$GITHUB_STEP_SUMMARY" || true
           if [ "$rc" -ne 0 ]; then
             echo "::error::gitleaks failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
             exit 1
@@ -214,7 +215,7 @@ jobs:
           set -euo pipefail
           case "$IMAGE" in
             *@sha256:????????????????????????????????????????????????????????????????) ;;
-            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+            *) echo "::error::scanner image must be pinned by @sha256 digest"; exit 1 ;;
           esac
           if ! command -v docker >/dev/null 2>&1; then
             echo "::error::no docker CLI on this runner; scan jobs only run in a container"
@@ -235,7 +236,7 @@ jobs:
           esac
           curl -fsSL --retry 3 --max-time 120 -o "$tools/osv-scanner" \
             "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_${asset}"
-          SUM_FILE="$tools/osv-scanner" SUM_WANT="$sha" python3 - <<'PY'
+          SUM_FILE="$tools/osv-scanner" SUM_WANT="$sha" python3 -I - <<'PY'
           import hashlib, os, sys
           got = hashlib.sha256(open(os.environ["SUM_FILE"], "rb").read()).hexdigest()
           if got != os.environ["SUM_WANT"]:
@@ -249,7 +250,6 @@ jobs:
           set -euo pipefail
           reports=/tmp/reports
           tools=/tmp/sec
-          trap 'echo "===SUMMARY-BEGIN==="; cat /tmp/summary.md; echo "===SUMMARY-END==="' EXIT
           # Exit 0 = clean, 1 = vulnerabilities, 128 = no lockfiles. Reviewed exceptions
           # live in the repo's osv-scanner.toml (IgnoredVulns + reason). This job keeps
           # network access: it queries osv.dev / deps.dev.
@@ -257,7 +257,7 @@ jobs:
           "$tools/osv-scanner" scan source -r \
             --format json --output-file "$reports/osv.json" --verbosity warn . || rc=$?
           echo "### osv-scanner" >> /tmp/summary.md
-          python3 - "$reports/osv.json" "$rc" <<'PY' | tee -a /tmp/summary.md
+          python3 -I - "$reports/osv.json" "$rc" <<'PY' | tee -a /tmp/summary.md
           import json, os, sys
           path, rc = sys.argv[1], int(sys.argv[2])
           if rc == 128:
@@ -308,26 +308,28 @@ jobs:
           # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
           # user's home, keys, agent socket and docker socket are not visible;
           # only the named non-secret variables below are passed in.
-          docker run -d --name "$name" \
+          docker run -d --rm --name "$name" \
             --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
             --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 1024 --memory 4g --stop-timeout 1 \
             --user "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
-            -e HOME=/tmp/home \
+            -e HOME=/tmp/home -e PYTHONSAFEPATH=1 -e PYTHONDONTWRITEBYTECODE=1 \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
              \
             "$IMAGE" sleep 7200 > /dev/null
           # Phase 1: install tools (network on).
           rc=0
-          docker exec "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase1.sh")" 2>&1 \
-            | sed -e 's/^::/ ::/' | tee -a "$log" || rc=$?
+          docker exec -w /tmp "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase1.sh")" 2>&1 \
+            | tr '\r' ' ' | sed -e 's/^::/ ::/' -e 's/^##\[/ ##[/' | tee -a "$log" || rc=$?
           # Phase 2: scan.
           if [ "$rc" -eq 0 ]; then
             docker exec "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase2.sh")" 2>&1 \
-              | sed -e 's/^::/ ::/' | tee -a "$log" || rc=$?
+              | tr '\r' ' ' | sed -e 's/^::/ ::/' -e 's/^##\[/ ##[/' | tee -a "$log" || rc=$?
           fi
-          awk '/^===SUMMARY-END===$/{f=0} f{print} /^===SUMMARY-BEGIN===$/{f=1}' "$log" >> "$GITHUB_STEP_SUMMARY"
+          # The summary is data copied out of the container into a file, never
+          # echoed to the runner command channel.
+          docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr '\r' ' ' >> "$GITHUB_STEP_SUMMARY" || true
           if [ "$rc" -ne 0 ]; then
             echo "::error::osv-scanner failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
             exit 1
@@ -364,7 +366,7 @@ jobs:
           set -euo pipefail
           case "$IMAGE" in
             *@sha256:????????????????????????????????????????????????????????????????) ;;
-            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+            *) echo "::error::scanner image must be pinned by @sha256 digest"; exit 1 ;;
           esac
           if ! command -v docker >/dev/null 2>&1; then
             echo "::error::no docker CLI on this runner; scan jobs only run in a container"
@@ -377,13 +379,7 @@ jobs:
           mkdir -p /tmp/home /tmp/reports /tmp/sec
           : > /tmp/summary.md
           tools=/tmp/sec
-          git ls-files -- ':(glob)**/requirements*.txt' ':(glob)**/requirements/*.txt' > /tmp/reqs.list
-          if [ ! -s /tmp/reqs.list ]; then
-            { echo "### pip-audit"; echo "No requirements files; pip-audit skipped."; } >> /tmp/summary.md
-            touch /tmp/skip
-            exit 0
-          fi
-          python3 -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "need CPython 3.12 (locks are cp312-only), got %s" % sys.version)'
+          python3 -I -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "need CPython 3.12 (locks are cp312-only), got %s" % sys.version)'
           cat > "$tools/pip-audit.lock" <<'LOCK'
           boolean-py==5.0 \
               --hash=sha256:ef28a70bd43115208441b53a045d1549e2f0ec6e3d08a9d142cbc41c1938e8d9
@@ -451,8 +447,8 @@ jobs:
           urllib3==2.8.0 \
               --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3
           LOCK
-          python3 -m venv "$tools/venv"
-          "$tools/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          python3 -I -m venv "$tools/venv"
+          "$tools/venv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary=:all: --no-deps -r "$tools/pip-audit.lock"
           "$tools/venv/bin/pip-audit" --version
 
@@ -461,9 +457,12 @@ jobs:
           set -euo pipefail
           reports=/tmp/reports
           tools=/tmp/sec
-          trap 'echo "===SUMMARY-BEGIN==="; cat /tmp/summary.md; echo "===SUMMARY-END==="' EXIT
-          if [ -f /tmp/skip ]; then exit 0; fi
           echo "### pip-audit" >> /tmp/summary.md
+          git ls-files -- ':(glob)**/requirements*.txt' ':(glob)**/requirements/*.txt' > /tmp/reqs.list
+          if [ ! -s /tmp/reqs.list ]; then
+            echo "No requirements files; nothing to audit." | tee -a /tmp/summary.md
+            exit 0
+          fi
           ignore_args=()
           if [ -f .security/pip-audit-ignore.txt ]; then
             while IFS= read -r line; do
@@ -481,7 +480,7 @@ jobs:
             # pip-audit audits exactly what is written, so every requirement must be ==
             # pinned. Ranges would need a dependency resolve (installing or building
             # packages), which this job never does; osv-scanner still scans those files.
-            if ! python3 - "$f" <<'PY'
+            if ! python3 -I - "$f" <<'PY'
           import sys
           for raw in open(sys.argv[1], encoding="utf-8", errors="replace"):
               line = raw.split(" #")[0].strip()
@@ -491,7 +490,15 @@ jobs:
                   sys.exit(1)
           PY
             then
-              echo "- skipped (not fully == pinned, osv-scanner still covers it): \`$f\`" | tee -a /tmp/summary.md
+              # Fail closed: an unpinned file is only accepted when it is listed (with a
+              # reason) in the reviewed exceptions file.
+              if [ -f .security/pip-audit-unpinned-ok.txt ] \
+                 && grep -qxF "$f" <(sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' .security/pip-audit-unpinned-ok.txt); then
+                echo "- accepted unpinned (reviewed exception, osv-scanner still covers it): \`$f\`" | tee -a /tmp/summary.md
+              else
+                errors=$((errors + 1))
+                echo "- ERROR not fully == pinned, cannot be audited: \`$f\`" | tee -a /tmp/summary.md
+              fi
               continue
             fi
             "$tools/venv/bin/pip-audit" \
@@ -501,7 +508,7 @@ jobs:
               echo "- ok: \`$f\`" | tee -a /tmp/summary.md
             elif [ "$rc" -eq 1 ] && [ -s "$out" ]; then
               vuln=$((vuln + 1))
-              python3 - "$out" "$f" <<'PY' | tee -a /tmp/summary.md
+              python3 -I - "$out" "$f" <<'PY' | tee -a /tmp/summary.md
           import json, sys
           data = json.load(open(sys.argv[1]))
           for d in data.get("dependencies", []):
@@ -515,7 +522,7 @@ jobs:
             fi
           done < /tmp/reqs.list
           if [ "$errors" -gt 0 ]; then
-            echo "ERROR: pip-audit failed on $errors file(s)."
+            echo "ERROR: pip-audit failed on $errors file(s): pin the requirements (pip-compile) or add the path to .security/pip-audit-unpinned-ok.txt with a reason."
             exit 1
           fi
           if [ "$vuln" -gt 0 ]; then
@@ -529,26 +536,28 @@ jobs:
           # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
           # user's home, keys, agent socket and docker socket are not visible;
           # only the named non-secret variables below are passed in.
-          docker run -d --name "$name" \
+          docker run -d --rm --name "$name" \
             --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
             --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 1024 --memory 4g --stop-timeout 1 \
             --user "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
-            -e HOME=/tmp/home \
+            -e HOME=/tmp/home -e PYTHONSAFEPATH=1 -e PYTHONDONTWRITEBYTECODE=1 \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
              \
             "$IMAGE" sleep 7200 > /dev/null
           # Phase 1: install tools (network on).
           rc=0
-          docker exec "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase1.sh")" 2>&1 \
-            | sed -e 's/^::/ ::/' | tee -a "$log" || rc=$?
+          docker exec -w /tmp "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase1.sh")" 2>&1 \
+            | tr '\r' ' ' | sed -e 's/^::/ ::/' -e 's/^##\[/ ##[/' | tee -a "$log" || rc=$?
           # Phase 2: scan.
           if [ "$rc" -eq 0 ]; then
             docker exec "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase2.sh")" 2>&1 \
-              | sed -e 's/^::/ ::/' | tee -a "$log" || rc=$?
+              | tr '\r' ' ' | sed -e 's/^::/ ::/' -e 's/^##\[/ ##[/' | tee -a "$log" || rc=$?
           fi
-          awk '/^===SUMMARY-END===$/{f=0} f{print} /^===SUMMARY-BEGIN===$/{f=1}' "$log" >> "$GITHUB_STEP_SUMMARY"
+          # The summary is data copied out of the container into a file, never
+          # echoed to the runner command channel.
+          docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr '\r' ' ' >> "$GITHUB_STEP_SUMMARY" || true
           if [ "$rc" -ne 0 ]; then
             echo "::error::pip-audit failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
             exit 1
@@ -585,7 +594,7 @@ jobs:
           set -euo pipefail
           case "$IMAGE" in
             *@sha256:????????????????????????????????????????????????????????????????) ;;
-            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+            *) echo "::error::scanner image must be pinned by @sha256 digest"; exit 1 ;;
           esac
           if ! command -v docker >/dev/null 2>&1; then
             echo "::error::no docker CLI on this runner; scan jobs only run in a container"
@@ -598,7 +607,7 @@ jobs:
           mkdir -p /tmp/home /tmp/reports /tmp/sec
           : > /tmp/summary.md
           tools=/tmp/sec
-          python3 -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "need CPython 3.12 (locks are cp312-only), got %s" % sys.version)'
+          python3 -I -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "need CPython 3.12 (locks are cp312-only), got %s" % sys.version)'
           cat > "$tools/semgrep.lock" <<'LOCK'
           annotated-types==0.8.0 \
               --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
@@ -761,8 +770,8 @@ jobs:
           zipp==4.1.2 \
               --hash=sha256:b30cb6cd253122169c47de245ca24a86bac2a5d3802ba15bf7ba6414eb9e144d
           LOCK
-          python3 -m venv "$tools/venv"
-          "$tools/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          python3 -I -m venv "$tools/venv"
+          "$tools/venv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary=:all: --no-deps -r "$tools/semgrep.lock"
           "$tools/venv/bin/semgrep" --version
           # Fetch the public p/security-audit ruleset once (no login, no token) so the scan
@@ -776,7 +785,6 @@ jobs:
           set -euo pipefail
           reports=/tmp/reports
           tools=/tmp/sec
-          trap 'echo "===SUMMARY-BEGIN==="; cat /tmp/summary.md; echo "===SUMMARY-END==="' EXIT
           exclude_args=()
           if [ -f .security/semgrep-ignore-rules.txt ]; then
             while IFS= read -r line; do
@@ -789,11 +797,11 @@ jobs:
           rc=0
           "$tools/venv/bin/semgrep" scan \
             --config "$tools/security-audit.yml" --severity ERROR --error \
-            --metrics=off --disable-version-check --quiet \
+            --metrics=off --disable-version-check --strict --quiet \
             ${exclude_args[@]+"${exclude_args[@]}"} \
             --json-output "$reports/semgrep.json" . || rc=$?
           echo "### semgrep" >> /tmp/summary.md
-          python3 - "$reports/semgrep.json" "$rc" <<'PY' | tee -a /tmp/summary.md
+          python3 -I - "$reports/semgrep.json" "$rc" <<'PY' | tee -a /tmp/summary.md
           import json, os, sys
           path, rc = sys.argv[1], int(sys.argv[2])
           if rc not in (0, 1) or not os.path.exists(path):
@@ -806,10 +814,12 @@ jobs:
           for r in res:
               print("- FAIL %s %s:%s" % (r["check_id"], r["path"], r["start"]["line"]))
           for e in errs[:10]:
-              print("- scan error: %s" % str(e.get("message", e))[:200])
+              print("- scan error (counts as failure): %s" % str(e.get("message", e))[:200])
+          if errs:
+              sys.exit(1)
           PY
           if [ "$rc" -ne 0 ]; then
-            echo "ERROR: semgrep reported High findings (or failed)."
+            echo "ERROR: semgrep reported High findings, or could not scan some files."
             exit 1
           fi
 
@@ -819,25 +829,25 @@ jobs:
           # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
           # user's home, keys, agent socket and docker socket are not visible;
           # only the named non-secret variables below are passed in.
-          docker run -d --name "$name" \
+          docker run -d --rm --name "$name" \
             --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
             --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 1024 --memory 4g --stop-timeout 1 \
             --user "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
-            -e HOME=/tmp/home \
+            -e HOME=/tmp/home -e PYTHONSAFEPATH=1 -e PYTHONDONTWRITEBYTECODE=1 \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
              \
             "$IMAGE" sleep 7200 > /dev/null
           # Phase 1: install tools (network on).
           rc=0
-          docker exec "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase1.sh")" 2>&1 \
-            | sed -e 's/^::/ ::/' | tee -a "$log" || rc=$?
+          docker exec -w /tmp "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase1.sh")" 2>&1 \
+            | tr '\r' ' ' | sed -e 's/^::/ ::/' -e 's/^##\[/ ##[/' | tee -a "$log" || rc=$?
           # This scanner needs no network once its tools are installed: cut the
           # container off from every network and prove it before touching repo content.
           if [ "$rc" -eq 0 ]; then
             docker network disconnect bridge "$name"
-            if docker exec "$name" python3 -c 'import socket, sys
+            if docker exec "$name" python3 -I -c 'import socket, sys
           s = socket.socket(); s.settimeout(4)
           try:
               s.connect(("1.1.1.1", 443)); sys.exit(1)
@@ -851,9 +861,11 @@ jobs:
           # Phase 2: scan.
           if [ "$rc" -eq 0 ]; then
             docker exec "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase2.sh")" 2>&1 \
-              | sed -e 's/^::/ ::/' | tee -a "$log" || rc=$?
+              | tr '\r' ' ' | sed -e 's/^::/ ::/' -e 's/^##\[/ ##[/' | tee -a "$log" || rc=$?
           fi
-          awk '/^===SUMMARY-END===$/{f=0} f{print} /^===SUMMARY-BEGIN===$/{f=1}' "$log" >> "$GITHUB_STEP_SUMMARY"
+          # The summary is data copied out of the container into a file, never
+          # echoed to the runner command channel.
+          docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr '\r' ' ' >> "$GITHUB_STEP_SUMMARY" || true
           if [ "$rc" -ne 0 ]; then
             echo "::error::semgrep failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
             exit 1
@@ -890,7 +902,7 @@ jobs:
           set -euo pipefail
           case "$IMAGE" in
             *@sha256:????????????????????????????????????????????????????????????????) ;;
-            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+            *) echo "::error::scanner image must be pinned by @sha256 digest"; exit 1 ;;
           esac
           if ! command -v docker >/dev/null 2>&1; then
             echo "::error::no docker CLI on this runner; scan jobs only run in a container"
@@ -903,12 +915,7 @@ jobs:
           mkdir -p /tmp/home /tmp/reports /tmp/sec
           : > /tmp/summary.md
           tools=/tmp/sec
-          if [ -z "$(git ls-files -- ':(glob)**/*.py' | head -n 1)" ]; then
-            { echo "### bandit"; echo "No Python files; bandit skipped."; } >> /tmp/summary.md
-            touch /tmp/skip
-            exit 0
-          fi
-          python3 -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "need CPython 3.12 (locks are cp312-only), got %s" % sys.version)'
+          python3 -I -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "need CPython 3.12 (locks are cp312-only), got %s" % sys.version)'
           cat > "$tools/bandit.lock" <<'LOCK'
           bandit==1.9.4 \
               --hash=sha256:f89ffa663767f5a0585ea075f01020207e966a9c0f2b9ef56a57c7963a3f6f8e
@@ -926,8 +933,8 @@ jobs:
           stevedore==5.10.0 \
               --hash=sha256:47c48dc09e75933106c1bba0a7690eef3b5acecdb807df6d47cc40b2532fa927
           LOCK
-          python3 -m venv "$tools/venv"
-          "$tools/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          python3 -I -m venv "$tools/venv"
+          "$tools/venv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary=:all: --no-deps -r "$tools/bandit.lock"
           "$tools/venv/bin/bandit" --version | head -1
 
@@ -936,9 +943,11 @@ jobs:
           set -euo pipefail
           reports=/tmp/reports
           tools=/tmp/sec
-          trap 'echo "===SUMMARY-BEGIN==="; cat /tmp/summary.md; echo "===SUMMARY-END==="' EXIT
-          if [ -f /tmp/skip ]; then exit 0; fi
           echo "### bandit" >> /tmp/summary.md
+          if [ -z "$(git ls-files -- ':(glob)**/*.py' | head -n 1)" ]; then
+            echo "No Python files; bandit skipped." | tee -a /tmp/summary.md
+            exit 0
+          fi
           # Exclude VCS, virtualenvs, vendored and git-ignored directories.
           excludes="./.git,./.venv,./venv,./node_modules,./.tox,./build,./dist,*/site-packages"
           while IFS= read -r d; do
@@ -953,7 +962,7 @@ jobs:
             --severity-level high -x "$excludes" \
             ${extra[@]+"${extra[@]}"} \
             -f json -o "$reports/bandit.json" -q || rc=$?
-          python3 - "$reports/bandit.json" "$rc" <<'PY' | tee -a /tmp/summary.md
+          python3 -I - "$reports/bandit.json" "$rc" <<'PY' | tee -a /tmp/summary.md
           import json, os, sys
           path, rc = sys.argv[1], int(sys.argv[2])
           if rc not in (0, 1) or not os.path.exists(path):
@@ -961,12 +970,17 @@ jobs:
               sys.exit(3)
           data = json.load(open(path))
           res = [r for r in data.get("results", []) if r.get("issue_severity") == "HIGH"]
-          print("HIGH findings: %d, parse errors: %d" % (len(res), len(data.get("errors", []))))
+          errs = data.get("errors", [])
+          print("HIGH findings: %d, files that could not be scanned: %d" % (len(res), len(errs)))
           for r in res:
               print("- FAIL %s %s:%s %s" % (r["test_id"], r["filename"], r["line_number"], r["test_name"]))
+          for e in errs[:10]:
+              print("- UNSCANNED (counts as failure): %s" % str(e)[:200])
+          if errs:
+              sys.exit(1)
           PY
           if [ "$rc" -ne 0 ]; then
-            echo "ERROR: bandit reported HIGH findings."
+            echo "ERROR: bandit reported HIGH findings, or could not scan some files."
             exit 1
           fi
 
@@ -976,25 +990,25 @@ jobs:
           # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
           # user's home, keys, agent socket and docker socket are not visible;
           # only the named non-secret variables below are passed in.
-          docker run -d --name "$name" \
+          docker run -d --rm --name "$name" \
             --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
             --cap-drop ALL --security-opt no-new-privileges \
             --pids-limit 1024 --memory 4g --stop-timeout 1 \
             --user "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
-            -e HOME=/tmp/home \
+            -e HOME=/tmp/home -e PYTHONSAFEPATH=1 -e PYTHONDONTWRITEBYTECODE=1 \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
              \
             "$IMAGE" sleep 7200 > /dev/null
           # Phase 1: install tools (network on).
           rc=0
-          docker exec "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase1.sh")" 2>&1 \
-            | sed -e 's/^::/ ::/' | tee -a "$log" || rc=$?
+          docker exec -w /tmp "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase1.sh")" 2>&1 \
+            | tr '\r' ' ' | sed -e 's/^::/ ::/' -e 's/^##\[/ ##[/' | tee -a "$log" || rc=$?
           # This scanner needs no network once its tools are installed: cut the
           # container off from every network and prove it before touching repo content.
           if [ "$rc" -eq 0 ]; then
             docker network disconnect bridge "$name"
-            if docker exec "$name" python3 -c 'import socket, sys
+            if docker exec "$name" python3 -I -c 'import socket, sys
           s = socket.socket(); s.settimeout(4)
           try:
               s.connect(("1.1.1.1", 443)); sys.exit(1)
@@ -1008,9 +1022,11 @@ jobs:
           # Phase 2: scan.
           if [ "$rc" -eq 0 ]; then
             docker exec "$name" bash -c "$(cat "$RUNNER_TEMP/sec-phase2.sh")" 2>&1 \
-              | sed -e 's/^::/ ::/' | tee -a "$log" || rc=$?
+              | tr '\r' ' ' | sed -e 's/^::/ ::/' -e 's/^##\[/ ##[/' | tee -a "$log" || rc=$?
           fi
-          awk '/^===SUMMARY-END===$/{f=0} f{print} /^===SUMMARY-BEGIN===$/{f=1}' "$log" >> "$GITHUB_STEP_SUMMARY"
+          # The summary is data copied out of the container into a file, never
+          # echoed to the runner command channel.
+          docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr '\r' ' ' >> "$GITHUB_STEP_SUMMARY" || true
           if [ "$rc" -ne 0 ]; then
             echo "::error::bandit failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
             exit 1
@@ -1044,7 +1060,7 @@ jobs:
           set -euo pipefail
           case "$IMAGE" in
             *@sha256:????????????????????????????????????????????????????????????????) ;;
-            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+            *) echo "::error::scanner image must be pinned by @sha256 digest"; exit 1 ;;
           esac
           docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
