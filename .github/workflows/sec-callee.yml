@@ -58,6 +58,11 @@ on:
 permissions:
   contents: read
 
+# Job containers default to `sh` (no pipefail); every script here needs bash.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   gitleaks:
     name: gitleaks (secrets)
