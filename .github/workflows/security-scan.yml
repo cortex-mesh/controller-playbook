@@ -1,5 +1,5 @@
 # Vendored copy of cortex-mesh/cortex-mesh .github/workflows/security-scan.yml
-# at commit e223ec83408ed92dfc6a58293bf2c7670c138d24
+# at commit cd61037205a7bab38f46c7525b371cb5cdb98262
 # (ADR-012). A public repo cannot call a private repo's reusable workflow, so
 # the jobs are copied here with fixed triggers and inputs.
 # Public repos get GitHub-hosted runners for free, so this uses ubuntu-latest.
@@ -178,7 +178,14 @@ jobs:
           fi
           # The summary is data copied out of the container into a file, never
           # echoed to the runner command channel.
-          docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr '\r' ' ' >> "$GITHUB_STEP_SUMMARY" || true
+          # It is rendered inside a code fence with control characters removed and
+          # any fence marker neutralised, so file names cannot inject markdown.
+          # shellcheck disable=SC2016
+          {
+            echo '```text'
+            docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr -d '\000-\010\013-\037' | sed -e 's/```/` ` `/g' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
             echo "::error::gitleaks failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
             exit 1
@@ -329,7 +336,14 @@ jobs:
           fi
           # The summary is data copied out of the container into a file, never
           # echoed to the runner command channel.
-          docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr '\r' ' ' >> "$GITHUB_STEP_SUMMARY" || true
+          # It is rendered inside a code fence with control characters removed and
+          # any fence marker neutralised, so file names cannot inject markdown.
+          # shellcheck disable=SC2016
+          {
+            echo '```text'
+            docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr -d '\000-\010\013-\037' | sed -e 's/```/` ` `/g' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
             echo "::error::osv-scanner failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
             exit 1
@@ -557,7 +571,14 @@ jobs:
           fi
           # The summary is data copied out of the container into a file, never
           # echoed to the runner command channel.
-          docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr '\r' ' ' >> "$GITHUB_STEP_SUMMARY" || true
+          # It is rendered inside a code fence with control characters removed and
+          # any fence marker neutralised, so file names cannot inject markdown.
+          # shellcheck disable=SC2016
+          {
+            echo '```text'
+            docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr -d '\000-\010\013-\037' | sed -e 's/```/` ` `/g' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
             echo "::error::pip-audit failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
             exit 1
@@ -778,7 +799,15 @@ jobs:
           # itself runs with no network. The snapshot hash is recorded for the audit trail.
           curl -fsSL --retry 3 --max-time 120 -o "$tools/security-audit.yml" https://semgrep.dev/c/p/security-audit
           test -s "$tools/security-audit.yml"
-          echo "semgrep ruleset p/security-audit sha256: $(sha256sum "$tools/security-audit.yml" | cut -d' ' -f1)" | tee -a /tmp/summary.md
+          # The ruleset is pinned by hash: a changed, truncated or tampered registry
+          # response fails the job instead of silently weakening the scan.
+          RULES_SHA256="6d2f9a77b0372395072aa859ffd47f57b5851e1511da72a6c1b7ff9898ee1313"
+          got="$(sha256sum "$tools/security-audit.yml" | cut -d' ' -f1)"
+          if [ "$got" != "$RULES_SHA256" ]; then
+            echo "ERROR: semgrep p/security-audit ruleset changed upstream (sha256 $got). Review it and bump RULES_SHA256 in the shared workflow (docs/runbooks/ci-security-scanning.md, Refresh the pins)."
+            exit 1
+          fi
+          echo "semgrep ruleset p/security-audit sha256 verified: $got" | tee -a /tmp/summary.md
 
           PHASE1
           cat > "$RUNNER_TEMP/sec-phase2.sh" <<'PHASE2'
@@ -865,7 +894,14 @@ jobs:
           fi
           # The summary is data copied out of the container into a file, never
           # echoed to the runner command channel.
-          docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr '\r' ' ' >> "$GITHUB_STEP_SUMMARY" || true
+          # It is rendered inside a code fence with control characters removed and
+          # any fence marker neutralised, so file names cannot inject markdown.
+          # shellcheck disable=SC2016
+          {
+            echo '```text'
+            docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr -d '\000-\010\013-\037' | sed -e 's/```/` ` `/g' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
             echo "::error::semgrep failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
             exit 1
@@ -1026,7 +1062,14 @@ jobs:
           fi
           # The summary is data copied out of the container into a file, never
           # echoed to the runner command channel.
-          docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr '\r' ' ' >> "$GITHUB_STEP_SUMMARY" || true
+          # It is rendered inside a code fence with control characters removed and
+          # any fence marker neutralised, so file names cannot inject markdown.
+          # shellcheck disable=SC2016
+          {
+            echo '```text'
+            docker exec "$name" cat /tmp/summary.md 2>/dev/null | tr -d '\000-\010\013-\037' | sed -e 's/```/` ` `/g' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
             echo "::error::bandit failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
             exit 1
