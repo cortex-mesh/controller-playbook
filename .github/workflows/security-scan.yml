@@ -1,5 +1,5 @@
 # Vendored copy of cortex-mesh/cortex-mesh .github/workflows/security-scan.yml
-# at commit 2ba8db3dd6444953dad8f8947eb31552d521d063
+# at commit 05f07dbf83dd95efcae076751556b9bdfcd499d6
 # (ADR-012). A public repo cannot call a private repo's reusable workflow, so
 # the jobs are copied here with fixed triggers and inputs.
 # Public repos get GitHub-hosted runners for free, so this uses ubuntu-latest.
@@ -79,6 +79,8 @@ jobs:
           persist-credentials: false
 
       - name: Stage trusted scanner config
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           # Scanner exceptions and settings are read from the BASE branch for pull
@@ -90,6 +92,16 @@ jobs:
             exit 1
           fi
           src="$GITHUB_WORKSPACE/.sec-base"
+          # A push to the default branch with no usable `before` (first push, recreated
+          # branch) has nothing older to read config from: the default-branch ref already
+          # points at the commit being scanned. Fail closed rather than let it vouch for itself.
+          if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REF:-}" = "refs/heads/${DEFAULT_BRANCH:-}" ]; then
+            base_sha="$(git --git-dir="$src/.git" rev-parse HEAD 2>/dev/null || true)"
+            if [ -z "$base_sha" ] || [ "$base_sha" = "${GITHUB_SHA:-}" ]; then
+              echo "::error::no earlier trusted scanner config exists for this push to the default branch (first push or recreated branch); the config would come from the commit being scanned"
+              exit 1
+            fi
+          fi
           # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
           # see its content. Fail closed unless the BASE branch lists the path in
           # .security/submodules-ok.txt (that path is then NOT scanned).
@@ -351,6 +363,8 @@ jobs:
           persist-credentials: false
 
       - name: Stage trusted scanner config
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           # Scanner exceptions and settings are read from the BASE branch for pull
@@ -362,6 +376,16 @@ jobs:
             exit 1
           fi
           src="$GITHUB_WORKSPACE/.sec-base"
+          # A push to the default branch with no usable `before` (first push, recreated
+          # branch) has nothing older to read config from: the default-branch ref already
+          # points at the commit being scanned. Fail closed rather than let it vouch for itself.
+          if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REF:-}" = "refs/heads/${DEFAULT_BRANCH:-}" ]; then
+            base_sha="$(git --git-dir="$src/.git" rev-parse HEAD 2>/dev/null || true)"
+            if [ -z "$base_sha" ] || [ "$base_sha" = "${GITHUB_SHA:-}" ]; then
+              echo "::error::no earlier trusted scanner config exists for this push to the default branch (first push or recreated branch); the config would come from the commit being scanned"
+              exit 1
+            fi
+          fi
           # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
           # see its content. Fail closed unless the BASE branch lists the path in
           # .security/submodules-ok.txt (that path is then NOT scanned).
@@ -590,6 +614,8 @@ jobs:
           persist-credentials: false
 
       - name: Stage trusted scanner config
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           # Scanner exceptions and settings are read from the BASE branch for pull
@@ -601,6 +627,16 @@ jobs:
             exit 1
           fi
           src="$GITHUB_WORKSPACE/.sec-base"
+          # A push to the default branch with no usable `before` (first push, recreated
+          # branch) has nothing older to read config from: the default-branch ref already
+          # points at the commit being scanned. Fail closed rather than let it vouch for itself.
+          if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REF:-}" = "refs/heads/${DEFAULT_BRANCH:-}" ]; then
+            base_sha="$(git --git-dir="$src/.git" rev-parse HEAD 2>/dev/null || true)"
+            if [ -z "$base_sha" ] || [ "$base_sha" = "${GITHUB_SHA:-}" ]; then
+              echo "::error::no earlier trusted scanner config exists for this push to the default branch (first push or recreated branch); the config would come from the commit being scanned"
+              exit 1
+            fi
+          fi
           # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
           # see its content. Fail closed unless the BASE branch lists the path in
           # .security/submodules-ok.txt (that path is then NOT scanned).
@@ -903,6 +939,8 @@ jobs:
           persist-credentials: false
 
       - name: Stage trusted scanner config
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           # Scanner exceptions and settings are read from the BASE branch for pull
@@ -914,6 +952,16 @@ jobs:
             exit 1
           fi
           src="$GITHUB_WORKSPACE/.sec-base"
+          # A push to the default branch with no usable `before` (first push, recreated
+          # branch) has nothing older to read config from: the default-branch ref already
+          # points at the commit being scanned. Fail closed rather than let it vouch for itself.
+          if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REF:-}" = "refs/heads/${DEFAULT_BRANCH:-}" ]; then
+            base_sha="$(git --git-dir="$src/.git" rev-parse HEAD 2>/dev/null || true)"
+            if [ -z "$base_sha" ] || [ "$base_sha" = "${GITHUB_SHA:-}" ]; then
+              echo "::error::no earlier trusted scanner config exists for this push to the default branch (first push or recreated branch); the config would come from the commit being scanned"
+              exit 1
+            fi
+          fi
           # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
           # see its content. Fail closed unless the BASE branch lists the path in
           # .security/submodules-ok.txt (that path is then NOT scanned).
@@ -1322,6 +1370,8 @@ jobs:
           persist-credentials: false
 
       - name: Stage trusted scanner config
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           # Scanner exceptions and settings are read from the BASE branch for pull
@@ -1333,6 +1383,16 @@ jobs:
             exit 1
           fi
           src="$GITHUB_WORKSPACE/.sec-base"
+          # A push to the default branch with no usable `before` (first push, recreated
+          # branch) has nothing older to read config from: the default-branch ref already
+          # points at the commit being scanned. Fail closed rather than let it vouch for itself.
+          if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REF:-}" = "refs/heads/${DEFAULT_BRANCH:-}" ]; then
+            base_sha="$(git --git-dir="$src/.git" rev-parse HEAD 2>/dev/null || true)"
+            if [ -z "$base_sha" ] || [ "$base_sha" = "${GITHUB_SHA:-}" ]; then
+              echo "::error::no earlier trusted scanner config exists for this push to the default branch (first push or recreated branch); the config would come from the commit being scanned"
+              exit 1
+            fi
+          fi
           # A submodule (gitlink, mode 160000) is not checked out, so no scanner would
           # see its content. Fail closed unless the BASE branch lists the path in
           # .security/submodules-ok.txt (that path is then NOT scanned).
