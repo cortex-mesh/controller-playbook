@@ -1,0 +1,2 @@
+# NEGATIVE TEST: a PR-added ignore file must not silence the scan
+7a0d414c807cd7fa1a10b0748525821f4c3a76fe:scripts/neg/secret.txt:aws-access-token:1
