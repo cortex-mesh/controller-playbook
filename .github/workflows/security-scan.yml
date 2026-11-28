@@ -1,0 +1,956 @@
+# Vendored copy of cortex-mesh/cortex-mesh .github/workflows/security-scan.yml
+# at commit e02d3f636ca60e3f14566497ce47f5b8accdebce
+# (ADR-012). A public repo cannot call a private repo's reusable workflow, so
+# the jobs are copied here with fixed triggers and inputs.
+# Public repos get GitHub-hosted runners for free, so this uses ubuntu-latest.
+# Keep it in sync with the shared workflow by hand; do not edit the scan logic here.
+#
+# Every scanner runs inside a throwaway, digest-pinned `docker run --rm` container
+# with only the workspace mounted read-only: no keys, no secrets, no GITHUB_TOKEN.
+# Fails on any real secret and on any High/Critical finding.
+name: Security scan
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1" # weekly full-history scan (Mon 03:17 UTC)
+  workflow_dispatch:
+
+# Read-only. Nothing in this workflow needs more.
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gitleaks:
+    name: gitleaks (secrets)
+    if: >-
+      contains(fromJSON('["push","pull_request","schedule","workflow_dispatch"]'), github.event_name) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out (no stored credentials)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run gitleaks in a throwaway container
+        env:
+          IMAGE: docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$IMAGE" in
+            *@sha256:????????????????????????????????????????????????????????????????) ;;
+            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+          esac
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "::error::no docker CLI on this runner; scan jobs only run in a container"
+            exit 1
+          fi
+          name="sec-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-gitleaks"
+          echo "$name" > "$RUNNER_TEMP/sec-container-name"
+          script="$RUNNER_TEMP/sec-scan.sh"
+          cat > "$script" <<'SCANSH'
+          set -euo pipefail
+          mkdir -p /tmp/home /tmp/reports /tmp/sec
+          : > /tmp/summary.md
+          trap 'echo "===SUMMARY-BEGIN==="; cat /tmp/summary.md; echo "===SUMMARY-END==="' EXIT
+          reports=/tmp/reports
+          tools=/tmp/sec
+          GITLEAKS_VERSION="8.30.1"
+          case "$(uname -m)" in
+            aarch64|arm64) asset=linux_arm64; sha=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 ;;
+            x86_64)        asset=linux_x64;   sha=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb ;;
+            *) echo "unsupported arch $(uname -m)"; exit 1 ;;
+          esac
+          curl -fsSL --retry 3 --max-time 120 -o "$tools/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${asset}.tar.gz"
+          SUM_FILE="$tools/gitleaks.tar.gz" SUM_WANT="$sha" python3 - <<'PY'
+          import hashlib, os, sys
+          got = hashlib.sha256(open(os.environ["SUM_FILE"], "rb").read()).hexdigest()
+          if got != os.environ["SUM_WANT"]:
+              sys.exit("gitleaks checksum mismatch: " + got)
+          PY
+          tar -xzf "$tools/gitleaks.tar.gz" -C "$tools" gitleaks
+          "$tools/gitleaks" version
+          # PR: base..head. Push: before..sha. Anything else (or a new branch, or a force
+          # push whose old tip is gone): full history reachable from HEAD.
+          range="--full-history HEAD"
+          case "$EVENT_NAME" in
+            pull_request)
+              range="${PR_BASE_SHA}..${PR_HEAD_SHA}" ;;
+            push)
+              if [ -n "$PUSH_BEFORE" ] && ! [[ "$PUSH_BEFORE" =~ ^0+$ ]] \
+                 && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                range="${PUSH_BEFORE}..${HEAD_SHA}"
+              fi ;;
+          esac
+          echo "gitleaks range: $range"
+          # --redact keeps secret values out of logs and reports. Exit 2 = leaks. The
+          # repo's .gitleaks.toml and .gitleaksignore are honored from the root.
+          rc=0
+          "$tools/gitleaks" git . \
+            --no-banner --no-color --redact --exit-code 2 \
+            --log-opts="$range" \
+            --report-format json --report-path "$reports/gitleaks.json" || rc=$?
+          {
+            echo "### gitleaks"
+            echo "range: \`$range\`"
+          } >> /tmp/summary.md
+          python3 - "$reports/gitleaks.json" "$rc" <<'PY' | tee -a /tmp/summary.md
+          import json, os, sys
+          path, rc = sys.argv[1], int(sys.argv[2])
+          findings = []
+          if os.path.exists(path):
+              findings = json.load(open(path)) or []
+          if rc not in (0, 2):
+              print("gitleaks ERROR (exit %d)" % rc)
+          elif not findings:
+              print("No secrets found.")
+          for f in findings:
+              # Never print Secret/Match. Fingerprint is what .gitleaksignore needs.
+              print("- %s %s:%s commit %s fingerprint `%s`" % (
+                  f.get("RuleID"), f.get("File"), f.get("StartLine"),
+                  (f.get("Commit") or "")[:10], f.get("Fingerprint")))
+          PY
+          if [ "$rc" -ne 0 ]; then
+            echo "ERROR: gitleaks failed (exit $rc). Rotate any real secret; for a reviewed false positive add its fingerprint to .gitleaksignore."
+            exit 1
+          fi
+
+          SCANSH
+          log="$RUNNER_TEMP/sec-scan.log"
+          rc=0
+          # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
+          # user's home, keys, agent socket and docker socket are not visible;
+          # only the named non-secret variables below are passed in.
+          docker run --rm --name "$name" \
+            --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 1024 --memory 4g \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -e HOME=/tmp/home \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
+            -e EVENT_NAME -e PR_BASE_SHA -e PR_HEAD_SHA -e PUSH_BEFORE -e HEAD_SHA \
+            "$IMAGE" bash -c "$(cat "$script")" 2>&1 \
+            | sed -e 's/^::/ ::/' | tee "$log" || rc=$?
+          awk '/^===SUMMARY-END===$/{f=0} f{print} /^===SUMMARY-BEGIN===$/{f=1}' "$log" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::gitleaks failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
+            exit 1
+          fi
+
+      - name: Remove container and temp files
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/sec-container-name" ] && command -v docker >/dev/null 2>&1; then
+            docker rm -f "$(cat "$RUNNER_TEMP/sec-container-name")" >/dev/null 2>&1 || true
+          fi
+          rm -f "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-scan.sh" "$RUNNER_TEMP/sec-scan.log"
+
+  osv-scanner:
+    name: osv-scanner (lockfiles)
+    if: >-
+      contains(fromJSON('["push","pull_request","schedule","workflow_dispatch"]'), github.event_name) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out (no stored credentials)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run osv-scanner in a throwaway container
+        env:
+          IMAGE: docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
+        run: |
+          set -euo pipefail
+          case "$IMAGE" in
+            *@sha256:????????????????????????????????????????????????????????????????) ;;
+            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+          esac
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "::error::no docker CLI on this runner; scan jobs only run in a container"
+            exit 1
+          fi
+          name="sec-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-osv"
+          echo "$name" > "$RUNNER_TEMP/sec-container-name"
+          script="$RUNNER_TEMP/sec-scan.sh"
+          cat > "$script" <<'SCANSH'
+          set -euo pipefail
+          mkdir -p /tmp/home /tmp/reports /tmp/sec
+          : > /tmp/summary.md
+          trap 'echo "===SUMMARY-BEGIN==="; cat /tmp/summary.md; echo "===SUMMARY-END==="' EXIT
+          reports=/tmp/reports
+          tools=/tmp/sec
+          OSV_VERSION="2.7.1"
+          case "$(uname -m)" in
+            aarch64|arm64) asset=linux_arm64; sha=983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81 ;;
+            x86_64)        asset=linux_amd64; sha=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8 ;;
+            *) echo "unsupported arch $(uname -m)"; exit 1 ;;
+          esac
+          curl -fsSL --retry 3 --max-time 120 -o "$tools/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_${asset}"
+          SUM_FILE="$tools/osv-scanner" SUM_WANT="$sha" python3 - <<'PY'
+          import hashlib, os, sys
+          got = hashlib.sha256(open(os.environ["SUM_FILE"], "rb").read()).hexdigest()
+          if got != os.environ["SUM_WANT"]:
+              sys.exit("osv-scanner checksum mismatch: " + got)
+          PY
+          chmod 0755 "$tools/osv-scanner"
+          "$tools/osv-scanner" --version | head -1
+          # Exit 0 = clean, 1 = vulnerabilities, 128 = no lockfiles. Reviewed exceptions
+          # live in the repo's osv-scanner.toml (IgnoredVulns + reason).
+          rc=0
+          "$tools/osv-scanner" scan source -r \
+            --format json --output-file "$reports/osv.json" --verbosity warn . || rc=$?
+          echo "### osv-scanner" >> /tmp/summary.md
+          python3 - "$reports/osv.json" "$rc" <<'PY' | tee -a /tmp/summary.md
+          import json, os, sys
+          path, rc = sys.argv[1], int(sys.argv[2])
+          if rc == 128:
+              print("No lockfiles found, nothing to scan.")
+              sys.exit(0)
+          if rc not in (0, 1) or not os.path.exists(path):
+              print("osv-scanner ERROR (exit %d)" % rc)
+              sys.exit(3)
+          data = json.load(open(path))
+          high, unknown = [], []
+          for res in data.get("results", []):
+              src = res.get("source", {}).get("path", "?")
+              for pkg in res.get("packages", []):
+                  p = pkg["package"]
+                  by_id = {v["id"]: v for v in pkg.get("vulnerabilities", [])}
+                  for g in pkg.get("groups", []):
+                      score = None
+                      try:
+                          score = float(g.get("max_severity"))
+                      except (TypeError, ValueError):
+                          pass
+                      labels = set()
+                      for i in g.get("ids", []):
+                          v = by_id.get(i, {})
+                          lab = (v.get("database_specific") or {}).get("severity")
+                          if lab:
+                              labels.add(str(lab).upper())
+                      row = "%s %s@%s (%s) score=%s labels=%s" % (
+                          ",".join(g.get("ids", [])[:3]), p["name"], p["version"],
+                          os.path.relpath(src), score, ",".join(sorted(labels)) or "-")
+                      if (score is not None and score >= 7.0) or labels & {"HIGH", "CRITICAL"}:
+                          high.append(row)
+                      else:
+                          unknown.append(row)
+          print("High/Critical: %d, lower or unscored: %d" % (len(high), len(unknown)))
+          for r in high:
+              print("- FAIL " + r)
+          for r in unknown[:25]:
+              print("- note " + r)
+          if len(unknown) > 25:
+              print("- note ... %d more" % (len(unknown) - 25))
+          sys.exit(1 if high else 0)
+          PY
+
+          SCANSH
+          log="$RUNNER_TEMP/sec-scan.log"
+          rc=0
+          # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
+          # user's home, keys, agent socket and docker socket are not visible;
+          # only the named non-secret variables below are passed in.
+          docker run --rm --name "$name" \
+            --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 1024 --memory 4g \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -e HOME=/tmp/home \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
+             \
+            "$IMAGE" bash -c "$(cat "$script")" 2>&1 \
+            | sed -e 's/^::/ ::/' | tee "$log" || rc=$?
+          awk '/^===SUMMARY-END===$/{f=0} f{print} /^===SUMMARY-BEGIN===$/{f=1}' "$log" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::osv-scanner failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
+            exit 1
+          fi
+
+      - name: Remove container and temp files
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/sec-container-name" ] && command -v docker >/dev/null 2>&1; then
+            docker rm -f "$(cat "$RUNNER_TEMP/sec-container-name")" >/dev/null 2>&1 || true
+          fi
+          rm -f "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-scan.sh" "$RUNNER_TEMP/sec-scan.log"
+
+  pip-audit:
+    name: pip-audit (Python requirements)
+    if: >-
+      contains(fromJSON('["push","pull_request","schedule","workflow_dispatch"]'), github.event_name) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out (no stored credentials)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run pip-audit in a throwaway container
+        env:
+          IMAGE: docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
+          PIP_AUDIT_FAILS: true
+        run: |
+          set -euo pipefail
+          case "$IMAGE" in
+            *@sha256:????????????????????????????????????????????????????????????????) ;;
+            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+          esac
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "::error::no docker CLI on this runner; scan jobs only run in a container"
+            exit 1
+          fi
+          name="sec-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-pipaudit"
+          echo "$name" > "$RUNNER_TEMP/sec-container-name"
+          script="$RUNNER_TEMP/sec-scan.sh"
+          cat > "$script" <<'SCANSH'
+          set -euo pipefail
+          mkdir -p /tmp/home /tmp/reports /tmp/sec
+          : > /tmp/summary.md
+          trap 'echo "===SUMMARY-BEGIN==="; cat /tmp/summary.md; echo "===SUMMARY-END==="' EXIT
+          reports=/tmp/reports
+          tools=/tmp/sec
+          git ls-files -- ':(glob)**/requirements*.txt' ':(glob)**/requirements/*.txt' > /tmp/reqs.list
+          echo "### pip-audit" >> /tmp/summary.md
+          if [ ! -s /tmp/reqs.list ]; then
+            echo "No requirements files; pip-audit skipped." | tee -a /tmp/summary.md
+            exit 0
+          fi
+          python3 -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "need CPython 3.12 (locks are cp312-only), got %s" % sys.version)'
+          cat > "$tools/pip-audit.lock" <<'LOCK'
+          boolean-py==5.0 \
+              --hash=sha256:ef28a70bd43115208441b53a045d1549e2f0ec6e3d08a9d142cbc41c1938e8d9
+          cachecontrol==0.15.0 \
+              --hash=sha256:10b7ab4387355ad9361d5b89bc0f6758e48099017be173241c4e0f20d9e1dad2
+          certifi==2026.11.20 \
+              --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
+          charset-normalizer==3.5.3 \
+              --hash=sha256:26c6ad87bb79628954b52f8f7b9e18ab5cd9667546712ded9689fb7677e630d6 \
+              --hash=sha256:70f65dd0c2ed79ea2d9776096e9c7d25e398c2c03eb31877753598d201d91784 \
+              --hash=sha256:84356c7b7ddf090e3e4692cb99fc820e6189b5f6662ca7e8589f41095cc8efca \
+              --hash=sha256:92bf85ecec3ad6374ae50d870bd1deb34de12bc1158b5fd09036d4c435c6f58c \
+              --hash=sha256:96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132 \
+              --hash=sha256:d4e7ecaa25f0dae672ac783c2e5aa9054a62e011749d64ff47b887af360a3e82 \
+              --hash=sha256:e5e4785d8a0adeadfbdf75f4efc357911842674651cbafd7e97f69b11ec3cbc6
+          cyclonedx-python-lib==11.13.0 \
+              --hash=sha256:e0aaeb8c9c2303af93764cefb4bc7b845ab77673540e7aaa6a650e43733ad7a7
+          defusedxml==0.7.1 \
+              --hash=sha256:a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61
+          filelock==4.3.2 \
+              --hash=sha256:02a8801bc6b2a80921bf3d7895c63084d53bae2a3c86783adce5ae2b89a1825b
+          idna==3.20 \
+              --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
+          license-expression==30.4.4 \
+              --hash=sha256:421788fdcadb41f049d2dc934ce666626265aeccefddd25e162a26f23bcbf8a4
+          markdown-it-py==4.3.0 \
+              --hash=sha256:7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa
+          mdurl==0.1.2 \
+              --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8
+          msgpack==1.2.4 \
+              --hash=sha256:112933726919f4239646cca9572e2c2fa5626358c670da8440aac09403100a48 \
+              --hash=sha256:90cba4996b18ec1201fcaabd01ec48ff4b9755416bcd52105ded2f89fe145c49 \
+              --hash=sha256:9ca1e78106675f2aed07dc37b842ce19be70010ab22c5c5c04688f0840d48539 \
+              --hash=sha256:c4d5bbdbea8f5669b3a734d6c226772804fb120848f99cbe63a0ddee63b049c9
+          packageurl-python==0.17.6 \
+              --hash=sha256:31a85c2717bc41dd818f3c62908685ff9eebcb68588213745b14a6ee9e7df7c9
+          packaging==26.4 \
+              --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+          pip==26.3 \
+              --hash=sha256:f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13
+          pip-api==0.0.35 \
+              --hash=sha256:66990d0da25378555cbb538db79384bab92d4617c6350dfd7a2126ba2a3a9894
+          pip-audit==2.10.1 \
+              --hash=sha256:99ef3f600a317c1945f1e89e227ef26e1c2d618429b8bd3fa6f4f7c440c4611a
+          pip-requirements-parser==32.0.1 \
+              --hash=sha256:4659bc2a667783e7a15d190f6fccf8b2486685b6dba4c19c3876314769c57526
+          platformdirs==4.14.9 \
+              --hash=sha256:d0d3a23e7ff282cfa94b77f5a22b81030dcb68ba0430f90c74f4bd8d090782ea
+          py-serializable==2.2.0 \
+              --hash=sha256:2cce775abc5aac12115f9ff572a145c7276d04a770090334bd4e51ed9c782415
+          pygments==2.21.0 \
+              --hash=sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9
+          pyparsing==3.3.3 \
+              --hash=sha256:ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4
+          requests==2.34.2 \
+              --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
+          rich==15.0.0 \
+              --hash=sha256:33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb
+          sortedcontainers==2.4.0 \
+              --hash=sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0
+          tomli==2.5.0 \
+              --hash=sha256:1f4a40d03fb9f63424f0979855bdeaf44dd7696b8d59501822c10ed30ba532df \
+              --hash=sha256:32a7b79ac57a2e83670ce329ccf675798bc5a2094783a63676866b70503f2e2b \
+              --hash=sha256:6cf74416bdc94ae458b14e37286c1073081850ac8459a00d0c5efef5d44294c6 \
+              --hash=sha256:9ebf8d19b17bd0daeb7b7dec81a946a439b753942fd0210d6e96c532249eea6b \
+              --hash=sha256:bf0b5e8e0f68ebb494356e577c06c139161efd8d3b9050f93b39b7c26cc54ff0
+          tomli-w==1.2.0 \
+              --hash=sha256:188306098d013b691fcadc011abd66727d3c414c571bb01b1a174ba8c983cf90
+          typing-extensions==4.16.0 \
+              --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+          urllib3==2.8.0 \
+              --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3
+          LOCK
+          python3 -m venv "$tools/venv"
+          "$tools/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --only-binary=:all: --no-deps -r "$tools/pip-audit.lock"
+          "$tools/venv/bin/pip-audit" --version
+          ignore_args=()
+          if [ -f .security/pip-audit-ignore.txt ]; then
+            while IFS= read -r line; do
+              id="${line%%#*}"; id="$(echo "$id" | tr -d '[:space:]')"
+              if [ -n "$id" ]; then ignore_args+=(--ignore-vuln "$id"); fi
+            done < .security/pip-audit-ignore.txt
+          fi
+          # Fully pinned files only (--no-deps --disable-pip: nothing is installed or built).
+          n=0; vuln=0; errors=0
+          while IFS= read -r f; do
+            n=$((n + 1))
+            out="$reports/pip-audit-$n.json"
+            rc=0
+            "$tools/venv/bin/pip-audit" \
+              -r "$f" --no-deps --disable-pip --progress-spinner off \
+              ${ignore_args[@]+"${ignore_args[@]}"} -f json -o "$out" 2> "$reports/pip-audit-$n.err" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "- ok: \`$f\`" | tee -a /tmp/summary.md
+            elif [ "$rc" -eq 1 ] && [ -s "$out" ]; then
+              vuln=$((vuln + 1))
+              python3 - "$out" "$f" <<'PY' | tee -a /tmp/summary.md
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          for d in data.get("dependencies", []):
+              ids = sorted({v["id"] for v in d.get("vulns", [])})
+              if ids:
+                  print("- VULN `%s`: %s==%s %s" % (sys.argv[2], d["name"], d.get("version"), ", ".join(ids)))
+          PY
+            else
+              errors=$((errors + 1))
+              echo "- ERROR \`$f\` (exit $rc): $(tail -n 3 "$reports/pip-audit-$n.err" | tr '\n' ' ')" | tee -a /tmp/summary.md
+            fi
+          done < /tmp/reqs.list
+          if [ "$errors" -gt 0 ]; then
+            echo "ERROR: pip-audit could not audit $errors file(s). Pin them with == (pip-compile)."
+            exit 1
+          fi
+          if [ "$vuln" -gt 0 ]; then
+            if [ "$PIP_AUDIT_FAILS" = "true" ]; then
+              echo "ERROR: pip-audit found known vulnerabilities in $vuln file(s). Upgrade, or record a reviewed exception in .security/pip-audit-ignore.txt."
+              exit 1
+            fi
+            echo "WARNING: pip-audit found known vulnerabilities in $vuln file(s) (report-only mode)." | tee -a /tmp/summary.md
+          fi
+
+          SCANSH
+          log="$RUNNER_TEMP/sec-scan.log"
+          rc=0
+          # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
+          # user's home, keys, agent socket and docker socket are not visible;
+          # only the named non-secret variables below are passed in.
+          docker run --rm --name "$name" \
+            --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 1024 --memory 4g \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -e HOME=/tmp/home \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
+            -e PIP_AUDIT_FAILS \
+            "$IMAGE" bash -c "$(cat "$script")" 2>&1 \
+            | sed -e 's/^::/ ::/' | tee "$log" || rc=$?
+          awk '/^===SUMMARY-END===$/{f=0} f{print} /^===SUMMARY-BEGIN===$/{f=1}' "$log" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::pip-audit failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
+            exit 1
+          fi
+
+      - name: Remove container and temp files
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/sec-container-name" ] && command -v docker >/dev/null 2>&1; then
+            docker rm -f "$(cat "$RUNNER_TEMP/sec-container-name")" >/dev/null 2>&1 || true
+          fi
+          rm -f "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-scan.sh" "$RUNNER_TEMP/sec-scan.log"
+
+  semgrep:
+    name: semgrep (p/security-audit)
+    if: >-
+      contains(fromJSON('["push","pull_request","schedule","workflow_dispatch"]'), github.event_name) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out (no stored credentials)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run semgrep in a throwaway container
+        env:
+          IMAGE: docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
+        run: |
+          set -euo pipefail
+          case "$IMAGE" in
+            *@sha256:????????????????????????????????????????????????????????????????) ;;
+            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+          esac
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "::error::no docker CLI on this runner; scan jobs only run in a container"
+            exit 1
+          fi
+          name="sec-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-semgrep"
+          echo "$name" > "$RUNNER_TEMP/sec-container-name"
+          script="$RUNNER_TEMP/sec-scan.sh"
+          cat > "$script" <<'SCANSH'
+          set -euo pipefail
+          mkdir -p /tmp/home /tmp/reports /tmp/sec
+          : > /tmp/summary.md
+          trap 'echo "===SUMMARY-BEGIN==="; cat /tmp/summary.md; echo "===SUMMARY-END==="' EXIT
+          reports=/tmp/reports
+          tools=/tmp/sec
+          python3 -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "need CPython 3.12 (locks are cp312-only), got %s" % sys.version)'
+          cat > "$tools/semgrep.lock" <<'LOCK'
+          annotated-types==0.8.0 \
+              --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
+          anyio==4.16.0 \
+              --hash=sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
+          attrs==26.1.0 \
+              --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309
+          boltons==21.0.0 \
+              --hash=sha256:b9bb7b58b2b420bbe11a6025fdef6d3e5edc9f76a42fb467afe7ca212ef9948b
+          bracex==3.2.4 \
+              --hash=sha256:82e9e738b63fca213c33211d30b0b1ca330896a1091736e78da2c1bcda93ab30
+          certifi==2026.11.20 \
+              --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
+          cffi==2.1.1 \
+              --hash=sha256:68e62fe11f30d5ca8289242866f0a5291402d8529ca2178ab8afc5c9694ae890 \
+              --hash=sha256:c1453022f490d2459a11819d83ad1d586e9ff65a12ac3e705ffebd46d3685dcf \
+              --hash=sha256:c8c69575568085ba0b1b10c0249d779a214aea6f6522e949a0fc9fb0fcb449d0 \
+              --hash=sha256:f81b3b8f3d4e343550fa4baa0e479bba9f2d29ce9c2e9b51d1ce1718d7442fcf
+          charset-normalizer==3.5.3 \
+              --hash=sha256:26c6ad87bb79628954b52f8f7b9e18ab5cd9667546712ded9689fb7677e630d6 \
+              --hash=sha256:70f65dd0c2ed79ea2d9776096e9c7d25e398c2c03eb31877753598d201d91784 \
+              --hash=sha256:84356c7b7ddf090e3e4692cb99fc820e6189b5f6662ca7e8589f41095cc8efca \
+              --hash=sha256:92bf85ecec3ad6374ae50d870bd1deb34de12bc1158b5fd09036d4c435c6f58c \
+              --hash=sha256:96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132 \
+              --hash=sha256:d4e7ecaa25f0dae672ac783c2e5aa9054a62e011749d64ff47b887af360a3e82 \
+              --hash=sha256:e5e4785d8a0adeadfbdf75f4efc357911842674651cbafd7e97f69b11ec3cbc6
+          click==8.4.2 \
+              --hash=sha256:e6f9f66136c816745b9d65817da91d61d957fb16e02e4dcd0552553c5a197b76
+          click-option-group==0.5.10 \
+              --hash=sha256:667f9dafdbe15f69c7e877e14c94175ab2e16b6a1ab4b7ffac51513ed624a8dc
+          colorama==0.4.6 \
+              --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+          cryptography==50.0.2 \
+              --hash=sha256:0ddc924c04591c2811ca024d62ecad4f7f6f08af8939c211438f48a16bd23602 \
+              --hash=sha256:0ec5f09541743261e66e291b4a0cbf0fb2997aeaab6d9e9c740b9dba1b58d1c2 \
+              --hash=sha256:1981f1db4630889b9ef7803fadef12b056f428cb6b85c27ba57b774793b6093c \
+              --hash=sha256:4061c0079120205fb760c58acab6443e217307dcf05e3702cf970e0689972856 \
+              --hash=sha256:630ebfea3bf689d075f82316324ff7433dc447fe6bc1bfc76524b74b4a9567d2 \
+              --hash=sha256:79def8d059362e7831389ed3be0ecdf58a89386e1271e35dd9f5af84e81bffd0 \
+              --hash=sha256:87e9ce85beb6b328ba370cc6e6aea483c92617b4c95b1d33a49297eb662bfb04 \
+              --hash=sha256:9dab55f57c74c3cad24c323bacbbd04be4705ba6eb0d92e920b1fc4837ed5079 \
+              --hash=sha256:c5e67125c7dca78d199ec4e116aa93dbb83494808ecbb8211a2cb09b1bf41dbd \
+              --hash=sha256:dfe9763530994147d9af1def057a5b9658b00e8f8fe8743d144d1e0911c2e454 \
+              --hash=sha256:ee247f5c245c9a2fe7c8e2214e295918838e44e00a45a6718451e4004219e767 \
+              --hash=sha256:f21e8a22c8605750c7af886bab299a363721264061b4ac0a30efb73cfd58efc5 \
+              --hash=sha256:f9f6143a8c75945eb960d9eb98905a441394abfa24afaae239d514ffb2586480 \
+              --hash=sha256:fa8f5efb344d6908a1ce62f4a24e2e5780f825d6f53f5f50ec5ffacac72936cb
+          exceptiongroup==1.2.2 \
+              --hash=sha256:3111b9d131c238bec2f8f516e123e14ba243563fb135d3fe885990585aa7795b
+          face==26.0.1 \
+              --hash=sha256:ab0a83c37c9789dce658a67a9a80eafaa113c9ec37c5a9d950ff5480542a062d
+          glom==25.12.0 \
+              --hash=sha256:b9f21e77f71a6576a43864e85066b8cc3f0f778d0d50961563f8981377a6dcb1
+          googleapis-common-protos==1.76.0 \
+              --hash=sha256:59e13344a9f3651aa201a03e2bee815a3bf43a4baf1f9ff8a9b62a840ce25fac
+          h11==0.16.0 \
+              --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
+          httpcore==1.0.9 \
+              --hash=sha256:2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55
+          httpx==0.29.0 \
+              --hash=sha256:6734dcf742ced6e8018e45d3f9f7728975b6b3e1085a24f3e2c056069d858bd1
+          httpx-sse==0.4.3 \
+              --hash=sha256:0ac1c9fe3c0afad2e0ebb25a934a59f4c7823b60792691f779fad2c5568830fc
+          idna==3.20 \
+              --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
+          importlib-metadata==8.7.1 \
+              --hash=sha256:5a1f80bf1daa489495071efbb095d75a634cf28a8bc299581244063b53176151
+          jsonschema==4.25.1 \
+              --hash=sha256:3fba0169e345c7175110351d456342c364814cfcf3b964ba4587f22915230a63
+          jsonschema-specifications==2025.9.1 \
+              --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe
+          markdown-it-py==4.3.0 \
+              --hash=sha256:7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa
+          mcp==1.29.0 \
+              --hash=sha256:f5a075bb611f23d6f4d080c6a1699fa62772eebc562ba9e66b306ddde1c755f7
+          mdurl==0.1.2 \
+              --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8
+          opentelemetry-api==1.37.0 \
+              --hash=sha256:accf2024d3e89faec14302213bc39550ec0f4095d1cf5ca688e1bfb1c8612f47
+          opentelemetry-exporter-otlp-proto-common==1.37.0 \
+              --hash=sha256:53038428449c559b0c564b8d718df3314da387109c4d36bd1b94c9a641b0292e
+          opentelemetry-exporter-otlp-proto-http==1.37.0 \
+              --hash=sha256:54c42b39945a6cc9d9a2a33decb876eabb9547e0dcb49df090122773447f1aef
+          opentelemetry-instrumentation==0.58b0 \
+              --hash=sha256:50f97ac03100676c9f7fc28197f8240c7290ca1baa12da8bfbb9a1de4f34cc45
+          opentelemetry-instrumentation-requests==0.58b0 \
+              --hash=sha256:672a0be0bb5b52bea0c11820b35e27edcf4cd22d34abe4afc59a92a80519f8a8
+          opentelemetry-instrumentation-threading==0.58b0 \
+              --hash=sha256:eacc072881006aceb5b9b6831bcdce718c67ef6f31ac0b32bd6a23a94d979b4a
+          opentelemetry-proto==1.37.0 \
+              --hash=sha256:8ed8c066ae8828bbf0c39229979bdf583a126981142378a9cbe9d6fd5701c6e2
+          opentelemetry-sdk==1.37.0 \
+              --hash=sha256:8f3c3c22063e52475c5dbced7209495c2c16723d016d39287dfc215d1771257c
+          opentelemetry-semantic-conventions==0.58b0 \
+              --hash=sha256:5564905ab1458b96684db1340232729fce3b5375a06e140e8904c78e4f815b28
+          opentelemetry-util-http==0.58b0 \
+              --hash=sha256:6c6b86762ed43025fbd593dc5f700ba0aa3e09711aedc36fd48a13b23d8cb1e7
+          packaging==26.4 \
+              --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+          peewee==3.19.0 \
+              --hash=sha256:de220b94766e6008c466e00ce4ba5299b9a832117d9eb36d45d0062f3cfd7417
+          protobuf==6.33.6 \
+              --hash=sha256:77179e006c476e69bf8e8ce866640091ec42e1beb80b213c3900006ecfba6901 \
+              --hash=sha256:9720e6961b251bde64edfdab7d500725a2af5280f3f4c87e57c0208376aa8c3a \
+              --hash=sha256:e2afbae9b8e1825e3529f88d514754e094278bb95eadc0e199751cdd9a2e82a2 \
+              --hash=sha256:e9db7e292e0ab79dd108d7f1a94fe31601ce1ee3f7b79e0692043423020b0593
+          pycparser==3.12 \
+              --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+          pydantic==2.14.4 \
+              --hash=sha256:653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc
+          pydantic-core==2.50.5 \
+              --hash=sha256:07a62d44515d674d750cfd86b7ce1dd93111be870f378d7c27b37aeb78d0cb4a \
+              --hash=sha256:24d23de96195ff9637e5940a7fbde3bea6a355b26fb5f491737dd803aa5d5a93 \
+              --hash=sha256:470bbc2495367f60d3ca849a8039e4c164701d10637e7743f4427d92651bdb6d \
+              --hash=sha256:a9bcf23628860d5a90cacdc188ee3b7d0547a38eb985214f03e7002a6ca0e558
+          pydantic-settings==2.16.3 \
+              --hash=sha256:d1db16a2d34006323a1b42c0640898da58adfbad7ec30baaa9e2b18aafc08999
+          pygments==2.21.0 \
+              --hash=sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9
+          pyjwt==2.15.1 \
+              --hash=sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193
+          python-dotenv==1.2.4 \
+              --hash=sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc
+          python-multipart==0.0.34 \
+              --hash=sha256:ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91
+          referencing==0.37.0 \
+              --hash=sha256:381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231
+          requests==2.34.2 \
+              --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
+          rich==15.0.0 \
+              --hash=sha256:33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb
+          rpds-py==2026.9.1 \
+              --hash=sha256:2693b2728bbcc48d09a981a356954b0c47c53ff25b545856f28a889ea619f69a \
+              --hash=sha256:50906f5aea24b5a865cbd0a589698288631d9f3a54c3a937c83aefa95a0d14af \
+              --hash=sha256:addeda51556dac7c1a2f14cda62db8b621cd12afba3091d03a96c72932387eab \
+              --hash=sha256:e21c1429e205828ea886a2293a4a2c8e01f4c25d9893ca330e97a6cf73f52e7b
+          ruamel-yaml==0.19.1 \
+              --hash=sha256:27592957fedf6e0b62f281e96effd28043345e0e66001f97683aa9a40c667c93
+          ruamel-yaml-clib==0.2.15 \
+              --hash=sha256:11e5499db1ccbc7f4b41f0565e4f799d863ea720e01d3e99fa0b7b5fcd7802c9 \
+              --hash=sha256:64da03cbe93c1e91af133f5bec37fd24d0d4ba2418eaf970d7166b0a26a148a2 \
+              --hash=sha256:71845d377c7a47afc6592aacfea738cc8a7e876d586dfba814501d8c53c1ba60 \
+              --hash=sha256:cb15a2e2a90c8475df45c0949793af1ff413acfb0a716b8b94e488ea95ce7cff
+          semantic-version==2.10.0 \
+              --hash=sha256:de78a3b8e0feda74cabc54aab2da702113e33ac9d9eb9d2389bcf1f58b7d9177
+          semgrep==1.187.0 \
+              --hash=sha256:79f0a3dc63607fada4ae2225599ab5eef8005124a8484814184df72805afcfc0 \
+              --hash=sha256:a44a8f486719e69fe38c451c70b4808bed5532bbcb4c25a8dd04a74617dfcca0 \
+              --hash=sha256:ad160ed527bd153b96616814366a6d17f451d37babf75df6705327aede0cc8bd
+          sse-starlette==3.7.1 \
+              --hash=sha256:c1bb3af0508c6c24cd4ab6257047654bbec01456a424bed36b36e8020cd7a37f
+          starlette==1.10.0 \
+              --hash=sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4
+          structlog==26.1.0 \
+              --hash=sha256:e081a26d6c373e6d201eca24eede26d8ffab07f88f477822e679183428d3d91e
+          tomli==2.4.1 \
+              --hash=sha256:0d85819802132122da43cb86656f8d1f8c6587d54ae7dcaf30e90533028b49fe \
+              --hash=sha256:136443dbd7e1dee43c68ac2694fde36b2849865fa258d39bf822c10e8068eac5 \
+              --hash=sha256:7f86fd587c4ed9dd76f318225e7d9b29cfc5a9d43de44e5754db8d1128487085 \
+              --hash=sha256:c742f741d58a28940ce01d58f0ab2ea3ced8b12402f162f4d534dfe18ba1cd6a \
+              --hash=sha256:ff18e6a727ee0ab0388507b89d1bc6a22b138d1e2fa56d1ad494586d61d2eae9
+          typing-extensions==4.16.0 \
+              --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+          typing-inspection==0.4.5 \
+              --hash=sha256:bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39
+          urllib3==2.8.0 \
+              --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3
+          uvicorn==0.54.0 \
+              --hash=sha256:505bdb0f318731d45f1f712071fc781a8981f6847a31c902c9f5e652d4f67faf
+          wcmatch==8.5.2 \
+              --hash=sha256:17d3ad3758f9d0b5b4dedc770b65420d4dac62e680229c287bf24c9db856a478
+          wrapt==1.17.3 \
+              --hash=sha256:042ec3bb8f319c147b1301f2393bc19dba6e176b7da446853406d041c36c7828 \
+              --hash=sha256:3af60380ba0b7b5aeb329bc4e402acd25bd877e98b3727b0135cb5c2efdaefe9 \
+              --hash=sha256:6b538e31eca1a7ea4605e44f81a48aa24c4632a277431a6ed3f328835901f4fd \
+              --hash=sha256:7171ae35d2c33d326ac19dd8facb1e82e5fd04ef8c6c0e394d7af55a55051c22 \
+              --hash=sha256:9baa544e6acc91130e926e8c802a17f3b16fbea0fd441b5a60f5cf2cc5c3deba \
+              --hash=sha256:ab232e7fdb44cdfbf55fc3afa31bcdb0d8980b9b95c38b6405df2acb672af0e0
+          zipp==4.1.2 \
+              --hash=sha256:b30cb6cd253122169c47de245ca24a86bac2a5d3802ba15bf7ba6414eb9e144d
+          LOCK
+          python3 -m venv "$tools/venv"
+          "$tools/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --only-binary=:all: --no-deps -r "$tools/semgrep.lock"
+          "$tools/venv/bin/semgrep" --version
+          exclude_args=()
+          if [ -f .security/semgrep-ignore-rules.txt ]; then
+            while IFS= read -r line; do
+              id="${line%%#*}"; id="$(echo "$id" | tr -d '[:space:]')"
+              if [ -n "$id" ]; then exclude_args+=(--exclude-rule "$id"); fi
+            done < .security/semgrep-ignore-rules.txt
+          fi
+          # Public registry ruleset, no login, no token, metrics off. Reviewed
+          # exceptions: .semgrepignore (paths), `# nosemgrep: <rule-id>` (lines),
+          # .security/semgrep-ignore-rules.txt (rule ids). Exit 1 = findings.
+          rc=0
+          "$tools/venv/bin/semgrep" scan \
+            --config p/security-audit --severity ERROR --error \
+            --metrics=off --disable-version-check --quiet \
+            ${exclude_args[@]+"${exclude_args[@]}"} \
+            --json-output "$reports/semgrep.json" . || rc=$?
+          echo "### semgrep" >> /tmp/summary.md
+          python3 - "$reports/semgrep.json" "$rc" <<'PY' | tee -a /tmp/summary.md
+          import json, os, sys
+          path, rc = sys.argv[1], int(sys.argv[2])
+          if rc not in (0, 1) or not os.path.exists(path):
+              print("semgrep ERROR (exit %d)" % rc)
+              sys.exit(3)
+          data = json.load(open(path))
+          res = data.get("results", [])
+          errs = data.get("errors", [])
+          print("High (ERROR) findings: %d, scan errors: %d" % (len(res), len(errs)))
+          for r in res:
+              print("- FAIL %s %s:%s" % (r["check_id"], r["path"], r["start"]["line"]))
+          for e in errs[:10]:
+              print("- scan error: %s" % str(e.get("message", e))[:200])
+          PY
+          if [ "$rc" -ne 0 ]; then
+            echo "ERROR: semgrep reported High findings (or failed)."
+            exit 1
+          fi
+
+          SCANSH
+          log="$RUNNER_TEMP/sec-scan.log"
+          rc=0
+          # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
+          # user's home, keys, agent socket and docker socket are not visible;
+          # only the named non-secret variables below are passed in.
+          docker run --rm --name "$name" \
+            --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 1024 --memory 4g \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -e HOME=/tmp/home \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
+             \
+            "$IMAGE" bash -c "$(cat "$script")" 2>&1 \
+            | sed -e 's/^::/ ::/' | tee "$log" || rc=$?
+          awk '/^===SUMMARY-END===$/{f=0} f{print} /^===SUMMARY-BEGIN===$/{f=1}' "$log" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::semgrep failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
+            exit 1
+          fi
+
+      - name: Remove container and temp files
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/sec-container-name" ] && command -v docker >/dev/null 2>&1; then
+            docker rm -f "$(cat "$RUNNER_TEMP/sec-container-name")" >/dev/null 2>&1 || true
+          fi
+          rm -f "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-scan.sh" "$RUNNER_TEMP/sec-scan.log"
+
+  bandit:
+    name: bandit (Python code)
+    if: >-
+      contains(fromJSON('["push","pull_request","schedule","workflow_dispatch"]'), github.event_name) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out (no stored credentials)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run bandit in a throwaway container
+        env:
+          IMAGE: docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
+        run: |
+          set -euo pipefail
+          case "$IMAGE" in
+            *@sha256:????????????????????????????????????????????????????????????????) ;;
+            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+          esac
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "::error::no docker CLI on this runner; scan jobs only run in a container"
+            exit 1
+          fi
+          name="sec-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-bandit"
+          echo "$name" > "$RUNNER_TEMP/sec-container-name"
+          script="$RUNNER_TEMP/sec-scan.sh"
+          cat > "$script" <<'SCANSH'
+          set -euo pipefail
+          mkdir -p /tmp/home /tmp/reports /tmp/sec
+          : > /tmp/summary.md
+          trap 'echo "===SUMMARY-BEGIN==="; cat /tmp/summary.md; echo "===SUMMARY-END==="' EXIT
+          reports=/tmp/reports
+          tools=/tmp/sec
+          echo "### bandit" >> /tmp/summary.md
+          if [ -z "$(git ls-files -- ':(glob)**/*.py' | head -n 1)" ]; then
+            echo "No Python files; bandit skipped." | tee -a /tmp/summary.md
+            exit 0
+          fi
+          python3 -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "need CPython 3.12 (locks are cp312-only), got %s" % sys.version)'
+          cat > "$tools/bandit.lock" <<'LOCK'
+          bandit==1.9.4 \
+              --hash=sha256:f89ffa663767f5a0585ea075f01020207e966a9c0f2b9ef56a57c7963a3f6f8e
+          markdown-it-py==4.3.0 \
+              --hash=sha256:7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa
+          mdurl==0.1.2 \
+              --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8
+          pygments==2.21.0 \
+              --hash=sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9
+          pyyaml==6.0.4 \
+              --hash=sha256:1088ad740f50c13178dad16fbc2fa1f634c791d42c7009fdb390e38e5b90b788 \
+              --hash=sha256:45e37dd647db9d67b757444c74060c064ace5fdaa08f42bf4fda3812275d423e \
+              --hash=sha256:4d30c2f186612bd2f9f07c08a4c96721af59cfc8da3ec7cb27dfa2834e8bb019 \
+              --hash=sha256:93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0
+          rich==15.0.0 \
+              --hash=sha256:33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb
+          stevedore==5.10.0 \
+              --hash=sha256:47c48dc09e75933106c1bba0a7690eef3b5acecdb807df6d47cc40b2532fa927
+          LOCK
+          python3 -m venv "$tools/venv"
+          "$tools/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --only-binary=:all: --no-deps -r "$tools/bandit.lock"
+          "$tools/venv/bin/bandit" --version | head -1
+          # Exclude VCS, virtualenvs, vendored and git-ignored directories.
+          excludes="./.git,./.venv,./venv,./node_modules,./.tox,./build,./dist,*/site-packages"
+          while IFS= read -r d; do
+            if [ -n "$d" ]; then excludes="$excludes,./${d%/}"; fi
+          done < <(git ls-files --others --ignored --exclude-standard --directory)
+          extra=()
+          if [ -f .security/bandit-baseline.json ]; then extra+=(-b .security/bandit-baseline.json); fi
+          if [ -f .security/bandit.yaml ]; then extra+=(-c .security/bandit.yaml); fi
+          # Reviewed exceptions: `# nosec Bxxx` (lines) or .security/bandit-baseline.json.
+          rc=0
+          "$tools/venv/bin/bandit" -r . \
+            --severity-level high -x "$excludes" \
+            ${extra[@]+"${extra[@]}"} \
+            -f json -o "$reports/bandit.json" -q || rc=$?
+          python3 - "$reports/bandit.json" "$rc" <<'PY' | tee -a /tmp/summary.md
+          import json, os, sys
+          path, rc = sys.argv[1], int(sys.argv[2])
+          if rc not in (0, 1) or not os.path.exists(path):
+              print("bandit ERROR (exit %d)" % rc)
+              sys.exit(3)
+          data = json.load(open(path))
+          res = [r for r in data.get("results", []) if r.get("issue_severity") == "HIGH"]
+          print("HIGH findings: %d, parse errors: %d" % (len(res), len(data.get("errors", []))))
+          for r in res:
+              print("- FAIL %s %s:%s %s" % (r["test_id"], r["filename"], r["line_number"], r["test_name"]))
+          PY
+          if [ "$rc" -ne 0 ]; then
+            echo "ERROR: bandit reported HIGH findings."
+            exit 1
+          fi
+
+          SCANSH
+          log="$RUNNER_TEMP/sec-scan.log"
+          rc=0
+          # Hardened, ephemeral: workspace read-only is the ONLY mount; the host
+          # user's home, keys, agent socket and docker socket are not visible;
+          # only the named non-secret variables below are passed in.
+          docker run --rm --name "$name" \
+            --read-only --tmpfs /tmp:rw,exec,nosuid,size=3g \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 1024 --memory 4g \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -e HOME=/tmp/home \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
+             \
+            "$IMAGE" bash -c "$(cat "$script")" 2>&1 \
+            | sed -e 's/^::/ ::/' | tee "$log" || rc=$?
+          awk '/^===SUMMARY-END===$/{f=0} f{print} /^===SUMMARY-BEGIN===$/{f=1}' "$log" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::bandit failed (exit $rc). See the job summary and log; add reviewed exceptions per docs/runbooks/ci-security-scanning.md."
+            exit 1
+          fi
+
+      - name: Remove container and temp files
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/sec-container-name" ] && command -v docker >/dev/null 2>&1; then
+            docker rm -f "$(cat "$RUNNER_TEMP/sec-container-name")" >/dev/null 2>&1 || true
+          fi
+          rm -f "$RUNNER_TEMP/sec-container-name" "$RUNNER_TEMP/sec-scan.sh" "$RUNNER_TEMP/sec-scan.log"
+
+  result:
+    name: security-scan result
+    needs: [gitleaks, osv-scanner, pip-audit, semgrep, bandit]
+    if: >-
+      always() &&
+      contains(fromJSON('["push","pull_request","schedule","workflow_dispatch"]'), github.event_name) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require every scan to have passed (in a throwaway container, no mounts)
+        env:
+          IMAGE: docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          case "$IMAGE" in
+            *@sha256:????????????????????????????????????????????????????????????????) ;;
+            *) echo "::error::container-image must be pinned by @sha256 digest"; exit 1 ;;
+          esac
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            -e RESULTS "$IMAGE" bash -c '
+              echo "scan results: $RESULTS"
+              for r in $RESULTS; do
+                if [ "$r" != "success" ]; then echo "a security scan did not pass ($r)"; exit 1; fi
+              done
+              echo "All security scans passed."'

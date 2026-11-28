@@ -1,0 +1,16 @@
+# gitleaks config for cortex-mesh repos (ADR-012). Copy to the repo root.
+# CI (security-scan.yml) and the pre-commit hook both read this file.
+title = "cortex-mesh gitleaks config"
+
+[extend]
+# Keep every built-in rule. Only add narrow, reviewed allowlists below.
+useDefault = true
+
+# Reviewed false positives only. Each entry needs a description saying why it is
+# not a secret and who reviewed it. Prefer a path or regex that matches exactly
+# one known-fake value over a broad directory allowlist. For a single historical
+# finding, put its fingerprint (printed in the job summary) in .gitleaksignore.
+#
+# [[allowlists]]
+# description = "Dummy token in a documented test fixture (reviewed by <name>, <date>)"
+# paths = ['''(^|/)tests/fixtures/dummy-token\.txt$''']
