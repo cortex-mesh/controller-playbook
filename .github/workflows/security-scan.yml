@@ -1,5 +1,5 @@
 # Vendored copy of cortex-mesh/cortex-mesh .github/workflows/security-scan.yml
-# at commit 05f07dbf83dd95efcae076751556b9bdfcd499d6
+# at commit ee09975ff31fa6d784a169ed2a5500181ac2590d
 # (ADR-012). A public repo cannot call a private repo's reusable workflow, so
 # the jobs are copied here with fixed triggers and inputs.
 # Public repos get GitHub-hosted runners for free, so this uses ubuntu-latest.
@@ -219,7 +219,10 @@ jobs:
             mkdir -p /tmp/gitleaks-no-ignore
             ignore_dir=/tmp/gitleaks-no-ignore
           fi
-          logopts="-m $range"
+          logopts="-m --text $range"
+          # --text (SEC-094 residual): git otherwise treats a file that contains a NUL
+          # byte as binary and omits its diff, so a secret in that file would not be
+          # seen. Archives and Git LFS content are still not scanned (see the runbook).
           # --redact keeps secret values out of logs and reports. Exit 2 = leaks.
           rc=0
           "$tools/gitleaks" git "$work/.git" \
