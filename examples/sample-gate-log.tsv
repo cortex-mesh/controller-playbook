@@ -18,4 +18,6 @@ ts	event	node	pr	head_sha	note
 2026-08-13T18:05:00Z	GATE	harbor-berth-api	example-app#12	abc1234	COMMENT on head; ci=none
 2026-08-13T19:00:00Z	REVISE 1	harbor-operator-ui	example-app#13	def5678	conflict banner missing
 2026-08-13T19:40:00Z	GATE	harbor-operator-ui	example-app#13	aa11bb2	COMMENT on new head
+2026-08-13T19:55:00Z	HUMAN	harbor-search-api	example-app#15	bb22cc3	stop=blocked: deploy credential missing; node paused until a later REVISE, SPLIT or GATE row
+2026-08-13T19:58:00Z	HUMAN	harbor-docs-site	example-app#14	ee99001	stop=exhausted: REVISE cap 3 reached; accept residual, split or drop (no REVISE 4)
 2026-08-13T20:00:00Z	HUMAN	~	~	~	production remains human

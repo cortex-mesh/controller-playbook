@@ -3,7 +3,7 @@
 - Status: Proposed
 - Date: 2026-12-10
 - Amends: [ADR 0007](0007-watchdog-heartbeat.md) (escalation and watchdog)
-- Related: [ADR 0002](0002-different-family-review.md), [ADR 0004](0004-three-gate-classes.md), cortex ADR-146 (bounded retries and a task resume record; private repo, `docs/adr/ADR-146-bounded-retries-terminal-states-and-task-resume-record.md`), cortex ADR-108 (self-improving skills and prompt evolution; private repo, stub)
+- Related: [ADR 0002](0002-different-family-review.md), [ADR 0004](0004-three-gate-classes.md), cortex ADR-146 (bounded retries and a task resume record; private repo, no public link), cortex ADR-108 (self-improving skills and prompt evolution; private repo, stub)
 
 ## Context
 
@@ -17,9 +17,9 @@ Separately, the method has no rule for how repeated failures are noticed or who 
 
 A loop is a REVISE sequence, a CI-fix or review-fix cycle, or a watchdog escalation. A loop that needs a human ends in exactly one of three stop reasons. A loop the CoS can unblock itself (for example a logged-out host) has not stopped; it stays `BLOCKED` per ADR 0007 and keeps going.
 
-- **accepted**: the gate evidence exists on the current head (this-SHA CI green, COMMENT review clean on this head).
+- **accepted**: the complete repository gate of [ADR 0004](0004-three-gate-classes.md) is satisfied on the current head: current-head CI green **or verified no-CI**, the different-family COMMENT review clean on this head, the product check, and the size cap.
 - **blocked**: the next useful step needs access, information or a decision that only a human can give.
-- **exhausted**: any applicable retry limit is reached: ADR 0007's same-blocker rule (evidence, one REVISE, then stop), the REVISE cap of 3 as an absolute ceiling, the same finding returning with no new diff or evidence, or a time or cost limit.
+- **exhausted**: any applicable retry limit is reached (a limit is never raised by this ADR): ADR 0007's same-blocker rule (evidence, one REVISE, then stop), the REVISE cap of 3 as an absolute ceiling, the same finding returning with no new diff or evidence, or a time or cost limit.
 
 Exhausted never counts as accepted, and is never `AWAITING GATE`. The producer does not declare itself accepted; the CoS derives it from CI and the review on the current head.
 
@@ -29,9 +29,14 @@ Exhausted never counts as accepted, and is never `AWAITING GATE`. The producer d
 | --- | --- | --- | --- |
 | accepted | `GATE`, `stop=accepted` | `state: AWAITING GATE`, `next_action: GATE` | `WAITING ON YOU: merge PR #N` |
 | blocked | `HUMAN`, `stop=blocked: <what is missing>` | state unchanged, `next_action: HUMAN` | `WAITING ON YOU: <the access or decision needed>` |
-| exhausted | `HUMAN`, `stop=exhausted: <which limit>` | `state: REVISE`, `review_round` as reached, `next_action: HUMAN` | `WAITING ON YOU: accept residual, unlock REVISE, split, or drop` |
+| exhausted | `HUMAN`, `stop=exhausted: <which limit>` | `state: REVISE`, `review_round` as reached, `next_action: HUMAN` | `WAITING ON YOU:` accept residual, split, or drop; plus **unlock REVISE only below the cap** (see below) |
 
-`HUMAN` is already the human-stop row in `gate-log/v1`, and "accept residual / unlock REVISE" is already the human action in ADR 0007, so the `gate-log/v1` columns, events and the status and graph schemas are unchanged. The `note` carries no names, IPs or hosts.
+`HUMAN` is already the human-stop row in `gate-log/v1`, and "accept residual / unlock REVISE" is already a human action in ADR 0007, so the `gate-log/v1` columns and events and the status and graph schemas are unchanged. The `note` carries no names, IPs or hosts. Two precise rules make the row usable by a resumed CoS:
+
+- **Per-track scope.** A `blocked` or `exhausted` `HUMAN` row **names the affected node** and, when known, the PR and head SHA (a bare `~` node means the whole goal, as in the sample's production row). The latest `HUMAN` row for a node **pauses that node** until a later authorized event for the same node (`REVISE n`, `SPLIT`, or `GATE`) is appended. While paused the node's status file has `next_action: HUMAN`, which **suppresses the 10-minute WORKING heartbeat** for that node (ADR 0007 already replaces the drip with a one-shot reminder at a human stop). Other nodes continue.
+- **Unlock is limit-specific.** "Unlock REVISE" appends the next numbered `REVISE` row, so it is offered only when the loop stopped **below** the REVISE cap (for example the repeated-defect or one-REVISE same-blocker rule at round 1 or 2). If the stop was at round 3 there is no REVISE 4: the human actions are accept residual, split, or drop.
+
+`examples/sample-gate-log.tsv` gains one `stop=blocked` and one `stop=exhausted` row to show the shape.
 
 ### 2. The next attempt is handed the exact failures
 
@@ -45,10 +50,10 @@ A recurring finding with no new evidence is a reason to stop as `exhausted`, not
 
 ### 3. Repeated failures become proposed rule changes, never applied unsupervised
 
-- **Candidate ledger.** Whenever a REVISE or stop happens, the CoS appends one row per finding or failing check to a local append-only candidate ledger kept next to the GATE log: date, a **recurrence key** (the check name or review-finding class plus a normalised failure signature), and a link to the review or CI run. The link is required, so each occurrence can be checked.
-- **Candidate.** A recurrence key with **2 or more** ledger rows (across tracks or PRs, with no week boundary) that has not been proposed or declined in the last 8 weeks.
+- **Candidate ledger.** Whenever a REVISE or stop happens, the CoS appends one row per finding or failing check to a local append-only candidate ledger kept next to the GATE log: date, a **recurrence key** (the check name or review-finding class plus a normalised failure signature), and a link to the review or CI run, which also serves as the occurrence id. The link is required, so each occurrence can be checked.
+- **Candidate.** A recurrence key with **2 or more distinct occurrence ids** (each a different review or CI run, not two rows for the same run) inside the trailing **8 weeks** and **after that key's last disposition date**, across tracks or PRs, with no week boundary. An old pair that was already proposed, approved or declined does not re-qualify by ageing out of a window; only new occurrences after the disposition count.
 - **Weekly proposals.** Once a week the CoS reads the whole ledger, not only that week's rows, and drafts one proposal per candidate: one proposed change to a skill, test, hook or rule, with the linked occurrences, the exact change, and how it would be checked. A week with no candidates produces no message.
-- **Nothing applies without the product owner's explicit yes** to that specific proposal, in their own words. A proposal is not applied by an agent's say-so, by a timer, or by silence. A declined proposal is logged so it is not re-proposed within the window.
+- **Nothing applies without the product owner's explicit yes** to that specific proposal, in their own words. A proposal is not applied by an agent's say-so, by a timer, or by silence. Every proposal's disposition (`proposed`, `approved` or `declined`) and date is appended to the same ledger, so the weekly pass applies the candidate rule deterministically.
 - An approved proposal ships as an ordinary PR through the existing gates in [ADR 0004](0004-three-gate-classes.md) and the review rule in [ADR 0002](0002-different-family-review.md).
 - There is no unsupervised "dreaming": no job rewrites skills, prompts or hooks from logs on its own.
 
