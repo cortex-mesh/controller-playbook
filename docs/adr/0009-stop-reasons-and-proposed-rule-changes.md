@@ -36,7 +36,15 @@ Exhausted never counts as accepted, and is never `AWAITING GATE`. The producer d
 - **Per-track scope.** A `blocked` or `exhausted` `HUMAN` row **names the affected node** and, when known, the PR and head SHA (a bare `~` node means the whole goal, as in the sample's production row). The latest `HUMAN` row for a node **pauses that node** until a later authorized event for the same node (`REVISE n`, `SPLIT`, or `GATE`) is appended. While paused the node's status file has `next_action: HUMAN`, which **suppresses the 10-minute WORKING heartbeat** for that node (ADR 0007 already replaces the drip with a one-shot reminder at a human stop). Other nodes continue.
 - **Unlock is limit-specific.** "Unlock REVISE" appends the next numbered `REVISE` row, so it is offered only when the loop stopped **below** the REVISE cap (for example the repeated-defect or one-REVISE same-blocker rule at round 1 or 2). If the stop was at round 3 there is no REVISE 4: the human actions are accept residual, split, or drop.
 
-`examples/sample-gate-log.tsv` gains one `stop=blocked` and one `stop=exhausted` row to show the shape.
+Illustration only (not a fixture; `examples/sample-gate-log.tsv` is unchanged and its existing rows are never rewritten, since the log is append-only; new `GATE` rows start their note with `stop=accepted` once this ADR is accepted). A node that exhausts its REVISE cap:
+
+```
+2026-09-02T10:00:00Z	DISPATCH	example-node	~	~	phase 1
+2026-09-02T11:00:00Z	REVISE 1	example-node	example-app#7	1111111	recurring: <finding class>
+2026-09-02T12:00:00Z	REVISE 2	example-node	example-app#7	2222222	recurring: <finding class>
+2026-09-02T13:00:00Z	REVISE 3	example-node	example-app#7	3333333	recurring: <finding class>
+2026-09-02T14:00:00Z	HUMAN	example-node	example-app#7	4444444	stop=exhausted: REVISE cap 3 reached
+```
 
 ### 2. The next attempt is handed the exact failures
 
@@ -51,9 +59,9 @@ A recurring finding with no new evidence is a reason to stop as `exhausted`, not
 ### 3. Repeated failures become proposed rule changes, never applied unsupervised
 
 - **Candidate ledger.** Whenever a REVISE or stop happens, the CoS appends one row per finding or failing check to a local append-only candidate ledger kept next to the GATE log: date, a **recurrence key** (the check name or review-finding class plus a normalised failure signature), and a link to the review or CI run, which also serves as the occurrence id. The link is required, so each occurrence can be checked.
-- **Candidate.** A recurrence key with **2 or more distinct occurrence ids** (each a different review or CI run, not two rows for the same run) inside the trailing **8 weeks** and **after that key's last disposition date**, across tracks or PRs, with no week boundary. An old pair that was already proposed, approved or declined does not re-qualify by ageing out of a window; only new occurrences after the disposition count.
+- **Candidate.** A recurrence key with **2 or more distinct occurrence ids** (each a different review or CI run, not two rows for the same run) inside the trailing **8 weeks**, counted only **after that key's last `approved` or `declined` disposition**, across tracks or PRs, with no week boundary, and with **no proposal currently open** for the key. An old pair that was already approved or declined does not re-qualify; only new occurrences after the disposition count.
 - **Weekly proposals.** Once a week the CoS reads the whole ledger, not only that week's rows, and drafts one proposal per candidate: one proposed change to a skill, test, hook or rule, with the linked occurrences, the exact change, and how it would be checked. A week with no candidates produces no message.
-- **Nothing applies without the product owner's explicit yes** to that specific proposal, in their own words. A proposal is not applied by an agent's say-so, by a timer, or by silence. Every proposal's disposition (`proposed`, `approved` or `declined`) and date is appended to the same ledger, so the weekly pass applies the candidate rule deterministically.
+- **Nothing applies without the product owner's explicit yes** to that specific proposal, in their own words. A proposal is not applied by an agent's say-so, by a timer, or by silence. Every proposal gets a stable **proposal id** (a short hash of the recurrence key plus the exact proposed change text) and each disposition row (`proposed`, `approved`, `declined`) carries the proposal id, the recurrence key, a UTC timestamp, and **evidence of the owner's specific yes or no**: a permalink to their reply, or their reply quoted verbatim. `proposed` does not reset the window. While a proposal is open (proposed, not yet approved or declined), new occurrences **attach to that proposal** and never create a second one for the same key. This makes the weekly pass deterministic and auditable.
 - An approved proposal ships as an ordinary PR through the existing gates in [ADR 0004](0004-three-gate-classes.md) and the review rule in [ADR 0002](0002-different-family-review.md).
 - There is no unsupervised "dreaming": no job rewrites skills, prompts or hooks from logs on its own.
 
