@@ -36,3 +36,7 @@ Every WORKING implementing/CI heartbeat opens with the label, then local time an
 - Grok Bot CoS uses a 10-minute routine every calendar day, including weekends, while any track is implementing or in CI. Claude-style controllers poll on the same cadence.
 - `WORKING` plus "still working on `dev-1`" is a valid heartbeat. Quiet-at-GATE is not. `AWAITING GATE` in the graph is `WAITING ON YOU: merge PR #N` to the human. A Bot with no implementing/CI tracks still needs the one-shot reminder while WAITING ON YOU.
 - Operators see whether a ping is a status, a request for them, or a stall the CoS is unblocking.
+
+## Amendments
+
+- 2026-12-10 (proposed): stop reasons for REVISE and escalation loops, and a weekly proposal path for repeated failures, are in [ADR 0009](0009-stop-reasons-and-proposed-rule-changes.md). The escalation rule above is unchanged.

@@ -129,4 +129,4 @@ The CoS cannot sit in one turn forever. A 10-minute routine (or a tmux watchdog 
 - Do not double-dispatch a progressing track.
 - Same blocker: (1) evidence, (2) one REVISE, (3) stop the track and escalate. No attempt 4. Independent tracks continue.
 
-See [ADR 0007](adr/0007-watchdog-heartbeat.md).
+See [ADR 0007](adr/0007-watchdog-heartbeat.md). Proposed amendment: [ADR 0009](adr/0009-stop-reasons-and-proposed-rule-changes.md) (stop reasons; repeated failures become proposals, never applied without the product owner).

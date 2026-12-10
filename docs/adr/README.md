@@ -16,5 +16,6 @@ These ADRs record the **controller method**, not a product architecture. Product
 | [0006](0006-meta-repo.md) | A meta-repo is a map, not a product | Accepted |
 | [0007](0007-watchdog-heartbeat.md) | A 10-minute heartbeat watches running tracks | Accepted |
 | [0008](0008-pre-dispatch-artifacts.md) | Pre-dispatch artifacts precede the goal prompt | Accepted |
+| [0009](0009-stop-reasons-and-proposed-rule-changes.md) | Loops end in a stated stop reason; repeated failures become proposed rule changes | Proposed |
 
-Status is accepted as of 2026-09-09.
+Status is accepted as of 2026-09-09, except ADR 0009, which is proposed (2026-12-10).
